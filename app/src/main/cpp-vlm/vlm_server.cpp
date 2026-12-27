@@ -14,6 +14,7 @@
 // carries the full conversation history, so KV cache is reset per request.
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstdint>
 #include <cstring>
@@ -95,25 +96,16 @@ bool parseArgs(int argc, char **argv, Args &out) {
 }
 
 bool base64Decode(const std::string &in, std::vector<uint8_t> &out) {
-    static const int8_t table[256] = {
-        -1, -1, -1, -1, -1, -1, -1, -1, -1, -2, -2, -1, -1, -2, -1, -1,
-        -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
-        -2, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, 62, -1, -1, -1, 63,
-        52, 53, 54, 55, 56, 57, 58, 59, 60, 61, -1, -1, -1, -1, -1, -1,
-        -1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14,
-        15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, -1, -1, -1, -1, -1,
-        -1, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40,
-        41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, -1, -1, -1, -1, -1,
-        -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
-        -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
-        -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
-        -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
-        -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
-        -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
-        -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
-        -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
-        -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
-    };
+    static const std::array<int8_t, 256> table = [] {
+        std::array<int8_t, 256> t{};
+        t.fill(-1);
+        t[32] = -2; t[9] = -2; t[13] = -2; t[10] = -2;
+        t['+'] = 62; t['/'] = 63;
+        for (int i = 0; i < 10; ++i) t['0' + i] = static_cast<int8_t>(52 + i);
+        for (int i = 0; i < 26; ++i) t['A' + i] = static_cast<int8_t>(i);
+        for (int i = 0; i < 26; ++i) t['a' + i] = static_cast<int8_t>(26 + i);
+        return t;
+    }();
     out.clear();
     out.reserve(in.size() * 3 / 4);
     int val = 0;
@@ -284,26 +276,25 @@ void registerChatEndpoint(httplib::Server &svr, Llm *llm) {
         }
         maxTokens = std::max(1, std::min(maxTokens, 2048));
 
-        // Encode while holding mutex: fills Omni's vision embeddings & mRoPE positions.
-        std::vector<int> inputIds = llm->tokenizer_encode(mp);
-        if (inputIds.empty()) {
-            llm->reset();
-            respondJson(res, 500, json{{"error", "MNN tokenizer_encode returned 0 tokens"}});
-            return;
-        }
-
-        // Reset KV cache and sampler overrides for a clean stateless call.
+        // Clean KV / position offset before encoding so mPositionIds align with a fresh sequence.
         llm->reset();
         llm->set_config(baseConfig);
         json samplerOverride = json::object();
+        samplerOverride["reuse_kv"] = false;
         if (body.contains("temperature") && body["temperature"].is_number()) {
             samplerOverride["temperature"] = std::max(0.0, std::min(2.0, body["temperature"].get<double>()));
         }
         if (body.contains("top_p") && body["top_p"].is_number()) {
             samplerOverride["top_p"] = std::max(0.01, std::min(1.0, body["top_p"].get<double>()));
         }
-        if (!samplerOverride.empty()) {
-            llm->set_config(samplerOverride.dump());
+        llm->set_config(samplerOverride.dump());
+
+        // Encode while holding mutex: fills Omni's vision embeddings & mRoPE positions.
+        std::vector<int> inputIds = llm->tokenizer_encode(mp);
+        if (inputIds.empty()) {
+            llm->reset();
+            respondJson(res, 500, json{{"error", "MNN tokenizer_encode returned 0 tokens"}});
+            return;
         }
 
         std::ostringstream oss;
