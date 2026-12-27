@@ -211,10 +211,11 @@ class ApiHttpServer(
         }
 
         when {
-            method == "GET" && path == "/v1/models" -> respondJson(output, 200, listModels())
-            method == "POST" && path == "/v1/images/generations" ->
+            method == "GET" && (path == "/v1/models" || path == "/models") ->
+                respondJson(output, 200, listModels())
+            method == "POST" && (path == "/v1/images/generations" || path == "/images/generations") ->
                 handleGeneration(output, body)
-            method == "POST" && path == "/v1/chat/completions" ->
+            method == "POST" && (path == "/v1/chat/completions" || path == "/chat/completions") ->
                 handleChatCompletion(output, body)
             else -> respondError(output, 404, "unknown endpoint: $method $path")
         }

@@ -1,6 +1,8 @@
 package io.github.xororz.localdream.api
 
 import io.github.xororz.localdream.data.ChatHistoryPolicy
+import java.io.File
+import java.nio.file.Files
 import java.util.Base64
 import java.util.Calendar
 import org.json.JSONObject
@@ -92,6 +94,36 @@ class ChatRequestParserTest {
                 """{"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"data:image/png;base64,!!!notbase64!!!"}}]}]}""",
             ).code,
         )
+    }
+
+    @Test
+    fun localFilePathAndFileUriAreSupported() {
+        val dir = Files.createTempDirectory("ld_img_test").toFile()
+        try {
+            val bytes = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 1, 2, 3)
+            val img = File(dir, "demo image.png").apply { writeBytes(bytes) }
+
+            val byPath = ChatRequestParser.parse(
+                """{"messages":[{"role":"user","content":[{"type":"text","text":"看图"},{"type":"image_url","image_url":{"url":${JSONObject.quote(img.absolutePath)}}}]}]}""",
+            )
+            assertEquals(1, byPath.imagePayloads.size)
+            assertTrue(byPath.imagePayloads[0].contentEquals(bytes))
+
+            val fileUri = img.toURI().toString()
+            val byUri = ChatRequestParser.parse(
+                """{"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":${JSONObject.quote(fileUri)}}}]}]}""",
+            )
+            assertEquals(1, byUri.imagePayloads.size)
+            assertTrue(byUri.imagePayloads[0].contentEquals(bytes))
+
+            val missing = File(dir, "missing.png").absolutePath
+            val err = parseFails(
+                """{"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":${JSONObject.quote(missing)}}}]}]}""",
+            )
+            assertEquals("image_file_not_found", err.code)
+        } finally {
+            dir.deleteRecursively()
+        }
     }
 
     @Test

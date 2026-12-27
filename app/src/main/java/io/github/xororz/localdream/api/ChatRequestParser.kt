@@ -1,5 +1,7 @@
 package io.github.xororz.localdream.api
 
+import java.io.ByteArrayOutputStream
+import java.io.File
 import java.util.Base64
 import java.util.UUID
 import org.json.JSONArray
@@ -189,12 +191,27 @@ object ChatRequestParser {
 
     private fun decodeDataUrlBase64(url: String, messageIndex: Int): ByteArray {
         val trimmedUrl = url.trim()
+        if (trimmedUrl.isEmpty()) {
+            throw ChatRequestException(
+                400,
+                "image_url url must not be empty (messages[$messageIndex])",
+                code = "invalid_image_url",
+            )
+        }
+        // ScarletKcKC 对接：支持本机路径（/sdcard/...）和 file:// URI，同时保留原有 base64 方式。
+        if (trimmedUrl.startsWith("file:", ignoreCase = true)) {
+            val path = decodePercentEncoding(fileUriToPath(trimmedUrl))
+            return readLocalImageFile(File(path), messageIndex)
+        }
+        if (trimmedUrl.startsWith("/")) {
+            return readLocalImageFile(File(trimmedUrl), messageIndex)
+        }
         if (trimmedUrl.startsWith("http://", ignoreCase = true) ||
             trimmedUrl.startsWith("https://", ignoreCase = true)
         ) {
             throw ChatRequestException(
                 400,
-                "remote image URLs are not supported; send data:image/...;base64,... (messages[$messageIndex])",
+                "remote image URLs are not supported; send a local path (/sdcard/...) or data:image/...;base64,... (messages[$messageIndex])",
                 code = "invalid_image_url",
             )
         }
@@ -223,6 +240,70 @@ object ChatRequestParser {
         }
         if (bytes.isEmpty() || bytes.size > MAX_IMAGE_BYTES) {
             throw ChatRequestException(400, "decoded image is empty or exceeds $MAX_IMAGE_BYTES bytes")
+        }
+        return bytes
+    }
+
+    private fun fileUriToPath(uri: String): String {
+        var path = uri.substringAfter(":")
+        if (path.startsWith("//")) {
+            path = path.substring(2)
+            if (path.startsWith("localhost/", ignoreCase = true)) {
+                path = path.substring("localhost".length)
+            }
+        }
+        return if (path.startsWith("/")) path else "/$path"
+    }
+
+    private fun decodePercentEncoding(path: String): String {
+        if (!path.contains('%')) return path
+        val out = ByteArrayOutputStream()
+        var i = 0
+        while (i < path.length) {
+            val ch = path[i]
+            if (ch == '%' && i + 2 < path.length) {
+                val hi = Character.digit(path[i + 1], 16)
+                val lo = Character.digit(path[i + 2], 16)
+                if (hi >= 0 && lo >= 0) {
+                    out.write((hi shl 4) or lo)
+                    i += 3
+                    continue
+                }
+            }
+            val raw = ch.toString().toByteArray(Charsets.UTF_8)
+            out.write(raw, 0, raw.size)
+            i++
+        }
+        return out.toString(Charsets.UTF_8)
+    }
+
+    private fun readLocalImageFile(file: File, messageIndex: Int): ByteArray {
+        if (!file.isFile) {
+            throw ChatRequestException(
+                400,
+                "local image file not found: ${file.path}; check path and grant All files access permission (messages[$messageIndex])",
+                code = "image_file_not_found",
+            )
+        }
+        val declaredSize = file.length()
+        if (declaredSize <= 0L || declaredSize > MAX_IMAGE_BYTES) {
+            throw ChatRequestException(
+                400,
+                "local image file is empty or exceeds $MAX_IMAGE_BYTES bytes: ${file.path}",
+                code = "invalid_image_size",
+            )
+        }
+        val bytes = try {
+            file.readBytes()
+        } catch (e: Exception) {
+            throw ChatRequestException(
+                400,
+                "cannot read local image file ${file.path}: ${e.message}; grant All files access permission (messages[$messageIndex])",
+                code = "image_file_unreadable",
+            )
+        }
+        if (bytes.isEmpty() || bytes.size > MAX_IMAGE_BYTES) {
+            throw ChatRequestException(400, "local image file is empty or exceeds $MAX_IMAGE_BYTES bytes")
         }
         return bytes
     }

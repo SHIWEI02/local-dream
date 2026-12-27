@@ -1,5 +1,7 @@
 package io.github.xororz.localdream.ui.screens
 
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -30,6 +32,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -43,9 +46,13 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.navigation.NavController
 import io.github.xororz.localdream.api.ApiPrefs
 import io.github.xororz.localdream.data.ModelRepository
+import io.github.xororz.localdream.data.ModelStorage
 import io.github.xororz.localdream.navigation.popBackStackIfResumed
 import io.github.xororz.localdream.service.ApiServerService
 
@@ -74,6 +81,21 @@ fun ApiServerScreen(navController: NavController) {
 
     val lanGranted = rememberLocalNetworkGranted()
     val requestLanPermission = rememberLocalNetworkRequest {}
+
+    var allFilesAccess by remember { mutableStateOf(ModelStorage.hasAllFilesAccess()) }
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                allFilesAccess = ModelStorage.hasAllFilesAccess()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+    val allFilesLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.StartActivityForResult(),
+    ) { }
 
     val repository = remember { ModelRepository.getInstance(context) }
     LaunchedEffect(Unit) { repository.ensureLoaded() }
@@ -181,6 +203,38 @@ fun ApiServerScreen(navController: NavController) {
                 }
             }
 
+            if (!allFilesAccess) {
+                item {
+                    Card(
+                        colors = CardDefaults.cardColors(
+                            containerColor = MaterialTheme.colorScheme.secondaryContainer,
+                        ),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Text(
+                                "本机路径识图：未授予「所有文件访问」权限",
+                                style = MaterialTheme.typography.bodySmall,
+                                fontWeight = FontWeight.Medium,
+                                color = MaterialTheme.colorScheme.onSecondaryContainer,
+                            )
+                            Text(
+                                "客户端直接传 /sdcard/Download/xxx.png 路径识图需要此权限（base64 传图不受影响）。授权后返回本页即可生效，无需重启服务。",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSecondaryContainer,
+                            )
+                            androidx.compose.material3.Button(
+                                onClick = {
+                                    ModelStorage.allFilesAccessIntents(context).any { intent ->
+                                        runCatching { allFilesLauncher.launch(intent) }.isSuccess
+                                    }
+                                },
+                            ) { Text("授予所有文件访问权限") }
+                        }
+                    }
+                }
+            }
+
             item {
                 OutlinedTextField(
                     value = idleText,
@@ -273,7 +327,8 @@ fun ApiServerScreen(navController: NavController) {
                 Spacer(Modifier.height(24.dp))
                 Text(
                     "用法：POST /v1/images/generations（model、prompt、size、steps、cfg）；" +
-                        "GET /v1/models；GET /health。当前构建为单并发，正在出图时新请求返回 429。",
+                        "GET /v1/models；POST /v1/chat/completions（image_url.url 支持 /sdcard/... 本机路径或 base64）；" +
+                        "GET /health。也兼容无前缀 /models、/images/generations、/chat/completions。当前构建为单并发，正在出图时新请求返回 429。",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )

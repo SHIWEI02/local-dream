@@ -99,6 +99,23 @@ jobs:
           ls -lh app/src/main/jniLibs/arm64-v8a/libvlm_core.so
           file app/src/main/jniLibs/arm64-v8a/libvlm_core.so || true
 
+      # CI 免费 runner 不编 QNN；从上游官方预编译包提取生图/DiT 引擎与运行库，
+      # 打进 APK 让用户直接覆盖安装 .apitest 后 Qwen2.1 生图无需 root 注入即可用。
+      - name: Bundle prebuilt QNN image engine and runtime libs
+        run: |
+          set -euo pipefail
+          curl -fL --retry 3 -o official_base.apk \
+            "https://github.com/xororz/local-dream/releases/download/v3.0.0-alpha.7/LocalDream_armv8a_3.0.0-alpha.7.apk"
+          unzip -o -j official_base.apk \
+            "lib/arm64-v8a/libstable_diffusion_core.so" \
+            "lib/arm64-v8a/libdit_engine.so" \
+            -d app/src/main/jniLibs/arm64-v8a/
+          mkdir -p app/src/main/assets
+          unzip -o official_base.apk "assets/qnnlibs/*" "assets/ditlibs/*" -d app/src/main/assets/
+          test -s app/src/main/jniLibs/arm64-v8a/libstable_diffusion_core.so
+          test -s app/src/main/jniLibs/arm64-v8a/libdit_engine.so
+          ls -lh app/src/main/jniLibs/arm64-v8a/ app/src/main/assets/qnnlibs app/src/main/assets/ditlibs
+
       - name: Compile Kotlin (fast failure signal)
         run: ./gradlew :app:compileBasicDebugKotlin --stacktrace --no-daemon
           -PRELEASE_STORE_FILE=$PWD/keystore.jks
@@ -129,6 +146,9 @@ jobs:
             -PRELEASE_KEY_ALIAS="$KEY_ALIAS" \
             -PRELEASE_KEY_PASSWORD="$KEY_PASS"
           cp app/build/outputs/apk/basic/debug/*.apk out-apks/localdream-api-apitest.apk
+          unzip -l out-apks/localdream-api-apitest.apk | grep "lib/arm64-v8a/libstable_diffusion_core.so"
+          unzip -l out-apks/localdream-api-apitest.apk | grep "lib/arm64-v8a/libdit_engine.so"
+          unzip -l out-apks/localdream-api-apitest.apk | grep "lib/arm64-v8a/libvlm_core.so"
           sha256sum out-apks/*.apk
 
       - name: Upload APK and build logs
@@ -152,8 +172,8 @@ jobs:
             - `localdream-api-apitest.apk`：独立包名 `io.github.xororz.localdream.apitest`，可与手机原版 LocalDream 并存并直接覆盖之前装过的 `.apitest` 包（CI 固定测试签名）。
             - `localdream-api.apk`：包名与原版一致（CI 测试签名，非官方签名，不能覆盖官方正式签名包）。
 
-            **内置引擎**：包含 MNN VLM 识图引擎 `libvlm_core.so`（支持 `/v1/chat/completions` base64 识图），支持模型页「识图」分页下载 Qwen2.5-VL-3B 或放入自定义 MNN 权重目录。
-            **不含**：高通 QNN `libstable_diffusion_core.so`（本包生图返回 503 属预期；需自托管 QNN SDK 2.51 编译生图引擎）。
+            **内置引擎**：包含 MNN VLM 识图引擎 `libvlm_core.so` 与官方预编译 QNN 生图引擎（`libstable_diffusion_core.so`、`libdit_engine.so`、`qnnlibs`/`ditlibs` 运行库），覆盖安装 `.apitest` 后识图和 Qwen2.1 生图均可直接用。
+            **ScarletKcKC 对接**：`/v1/chat/completions` 的 `image_url.url` 支持本机路径（`/sdcard/...`、`file://...`）和原有 base64；同时兼容无前缀 `/models`、`/images/generations`、`/chat/completions`（建议在 API 设置页授予「所有文件访问」权限）。
           prerelease: true
           make_latest: 'false'
           files: |
