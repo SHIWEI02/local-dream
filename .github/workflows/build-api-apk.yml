@@ -47,14 +47,14 @@ jobs:
 
       - name: Compile Kotlin (fast failure signal)
         run: ./gradlew :app:compileBasicDebugKotlin --stacktrace --no-daemon
-          -PRELEASE_STORE_FILE=keystore.jks
+          -PRELEASE_STORE_FILE=$PWD/keystore.jks
           -PRELEASE_STORE_PASSWORD=cifake123
           -PRELEASE_KEY_ALIAS=ci
           -PRELEASE_KEY_PASSWORD=cifake123
 
       - name: Assemble debug APK (no native engine)
         run: ./gradlew :app:assembleBasicDebug --stacktrace --no-daemon
-          -PRELEASE_STORE_FILE=keystore.jks
+          -PRELEASE_STORE_FILE=$PWD/keystore.jks
           -PRELEASE_STORE_PASSWORD=cifake123
           -PRELEASE_KEY_ALIAS=ci
           -PRELEASE_KEY_PASSWORD=cifake123
