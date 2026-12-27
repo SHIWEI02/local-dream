@@ -1,0 +1,1422 @@
+From 6b7de4e743f1bf1204940ea43fe76a13dcd7895f Mon Sep 17 00:00:00 2001
+From: dev <a@b>
+Date: Sun, 27 Dec 2026 17:45:50 +0800
+Subject: [PATCH] feat(api): local OpenAI-compatible image API (P1)
+
+- new api/ package: ApiPrefs (persisted settings), ApiBackend (on-demand
+  model load + configurable idle unload), ApiHttpServer (OpenAI subset)
+- new ApiServerService foreground service owning the gateway
+- new ApiServerScreen + menu entry, sibling of device-interconnection
+- BackendService: apiKeepAlive keeps the process alive between requests
+- device interconnection untouched
+---
+ app/src/main/AndroidManifest.xml              |   9 +
+ .../github/xororz/localdream/MainActivity.kt  |   4 +
+ .../xororz/localdream/api/ApiBackend.kt       | 117 ++++
+ .../xororz/localdream/api/ApiHttpServer.kt    | 535 ++++++++++++++++++
+ .../github/xororz/localdream/api/ApiPrefs.kt  | 111 ++++
+ .../localdream/navigation/Navigation.kt       |   5 +
+ .../localdream/service/ApiServerService.kt    | 213 +++++++
+ .../localdream/service/BackendService.kt      |  11 +-
+ .../localdream/ui/screens/ApiServerScreen.kt  | 252 +++++++++
+ .../localdream/ui/screens/ModelListScreen.kt  |  10 +
+ app/src/main/res/values-zh/strings.xml        |   2 +
+ app/src/main/res/values/strings.xml           |   2 +
+ 12 files changed, 1270 insertions(+), 1 deletion(-)
+ create mode 100644 app/src/main/java/io/github/xororz/localdream/api/ApiBackend.kt
+ create mode 100644 app/src/main/java/io/github/xororz/localdream/api/ApiHttpServer.kt
+ create mode 100644 app/src/main/java/io/github/xororz/localdream/api/ApiPrefs.kt
+ create mode 100644 app/src/main/java/io/github/xororz/localdream/service/ApiServerService.kt
+ create mode 100644 app/src/main/java/io/github/xororz/localdream/ui/screens/ApiServerScreen.kt
+
+diff --git a/app/src/main/AndroidManifest.xml b/app/src/main/AndroidManifest.xml
+index f93369e..d86907e 100644
+--- a/app/src/main/AndroidManifest.xml
++++ b/app/src/main/AndroidManifest.xml
+@@ -86,5 +86,14 @@
+             android:enabled="true"
+             android:exported="false"
+             android:foregroundServiceType="dataSync" />
++
++        <!-- Local OpenAI-compatible API: owns the HTTP gateway and drives the
++             generation backend on demand. Same foreground type as the backend
++             it keeps alive. -->
++        <service
++            android:name=".service.ApiServerService"
++            android:enabled="true"
++            android:exported="false"
++            android:foregroundServiceType="dataSync" />
+     </application>
+ </manifest>
+diff --git a/app/src/main/java/io/github/xororz/localdream/MainActivity.kt b/app/src/main/java/io/github/xororz/localdream/MainActivity.kt
+index a69bc6e..4f0e8fd 100644
+--- a/app/src/main/java/io/github/xororz/localdream/MainActivity.kt
++++ b/app/src/main/java/io/github/xororz/localdream/MainActivity.kt
+@@ -25,6 +25,7 @@ import androidx.navigation.compose.rememberNavController
+ import androidx.navigation.navArgument
+ import io.github.xororz.localdream.data.MigrationState
+ import io.github.xororz.localdream.navigation.Screen
++import io.github.xororz.localdream.ui.screens.ApiServerScreen
+ import io.github.xororz.localdream.ui.screens.HistoryScreen
+ import io.github.xororz.localdream.ui.screens.MigrationScreen
+ import io.github.xororz.localdream.ui.screens.ModelListScreen
+@@ -206,5 +207,8 @@ private fun AppContent() {
+         composable(Screen.RemoteLink.route) {
+             RemoteScreen(navController)
+         }
++        composable(Screen.ApiServer.route) {
++            ApiServerScreen(navController)
++        }
+     }
+ }
+diff --git a/app/src/main/java/io/github/xororz/localdream/api/ApiBackend.kt b/app/src/main/java/io/github/xororz/localdream/api/ApiBackend.kt
+new file mode 100644
+index 0000000..a8deea2
+--- /dev/null
++++ b/app/src/main/java/io/github/xororz/localdream/api/ApiBackend.kt
+@@ -0,0 +1,117 @@
++package io.github.xororz.localdream.api
++
++import android.content.Context
++import android.content.Intent
++import android.util.Log
++import io.github.xororz.localdream.data.Model
++import io.github.xororz.localdream.service.BackendService
++import io.github.xororz.localdream.service.BackendService.BackendState
++import kotlinx.coroutines.CoroutineScope
++import kotlinx.coroutines.Job
++import kotlinx.coroutines.delay
++import kotlinx.coroutines.flow.first
++import kotlinx.coroutines.launch
++import kotlinx.coroutines.withTimeoutOrNull
++
++/**
++ * Owns the native generation backend on behalf of the HTTP gateway.
++ *
++ * The backend is a child process serving exactly one model, so "unload after
++ * N seconds idle" is simply "stop the process". Everything here is
++ * process-level: [ensure] converges the backend to the requested model and
++ * resolution, [touch] (re)arms the idle teardown after a finished request.
++ *
++ * The native port is fixed at 8081 by BackendService, and the process only
++ * binds loopback unless the user enabled LAN access for the app itself — the
++ * gateway is the thing clients talk to, never this port.
++ */
++class ApiBackend(
++    private val context: Context,
++    private val scope: CoroutineScope,
++    private val prefs: ApiPrefs,
++) {
++    private var idleJob: Job? = null
++
++    /**
++     * Makes sure [model] is loaded and serving [width]x[height].
++     *
++     * @return null when the backend is ready, or a human-readable reason.
++     */
++    suspend fun ensure(model: Model, width: Int, height: Int): String? {
++        // A new request inside the idle window keeps the loaded model alive.
++        cancelIdle()
++
++        val alreadyServing =
++            BackendService.backendState.value is BackendState.Running &&
++                BackendService.servingModelId.value == model.id &&
++                BackendService.servingResolution.value == Pair(width, height)
++        if (alreadyServing) return null
++
++        val intent = Intent(context, BackendService::class.java).apply {
++            putExtra("modelId", model.id)
++            putExtra("backendType", model.backendType)
++            putExtra("width", width)
++            putExtra("height", height)
++        }
++        // The API service is started while the app is in the foreground and
++        // has already promoted BackendService to a foreground service via
++        // ACTION_STANDBY, so a plain startService is allowed here even when
++        // the request itself arrives from the network later on.
++        val started = runCatching { context.startService(intent) }
++            .onFailure { Log.e(TAG, "startService failed", it) }
++            .isSuccess
++        if (!started) return "failed to start backend for model '${model.id}'"
++
++        val settled = withTimeoutOrNull(START_TIMEOUT_MS) {
++            BackendService.backendState.first { state ->
++                (state is BackendState.Running &&
++                    BackendService.servingModelId.value == model.id) ||
++                    (state is BackendState.Error && state.modelId == model.id)
++            }
++        }
++        return when (settled) {
++            null -> "backend did not become ready within ${START_TIMEOUT_MS / 1000}s"
++            is BackendState.Error -> settled.message
++            else -> null
++        }
++    }
++
++    /** Starts the idle countdown that unloads the model once it expires. */
++    fun touch() {
++        cancelIdle()
++        val seconds = prefs.idleSeconds
++        idleJob = scope.launch {
++            delay(seconds * 1000L)
++            Log.i(TAG, "idle for ${seconds}s, unloading backend")
++            stop()
++        }
++    }
++
++    fun stop() {
++        cancelIdle()
++        runCatching {
++            context.startService(
++                Intent(context, BackendService::class.java)
++                    .setAction(BackendService.ACTION_STOP),
++            )
++        }.onFailure { Log.w(TAG, "stop command failed", it) }
++    }
++
++    fun shutdown() {
++        cancelIdle()
++        stop()
++    }
++
++    private fun cancelIdle() {
++        idleJob?.cancel()
++        idleJob = null
++    }
++
++    companion object {
++        private const val TAG = "ApiBackend"
++
++        // DiT packages re-read multi-GB weights from disk and upload them to
++        // the HTP, so allow a generous window before declaring failure.
++        private const val START_TIMEOUT_MS = 240_000L
++    }
++}
+diff --git a/app/src/main/java/io/github/xororz/localdream/api/ApiHttpServer.kt b/app/src/main/java/io/github/xororz/localdream/api/ApiHttpServer.kt
+new file mode 100644
+index 0000000..bf085e1
+--- /dev/null
++++ b/app/src/main/java/io/github/xororz/localdream/api/ApiHttpServer.kt
+@@ -0,0 +1,535 @@
++package io.github.xororz.localdream.api
++
++import android.content.Context
++import android.util.Log
++import io.github.xororz.localdream.data.GenerationMode
++import io.github.xororz.localdream.data.HistoryManager
++import io.github.xororz.localdream.data.Model
++import io.github.xororz.localdream.data.ModelRepository
++import io.github.xororz.localdream.ui.screens.GenerationParameters
++import io.github.xororz.localdream.utils.LocalNetworkPermission
++import java.io.BufferedInputStream
++import java.io.BufferedOutputStream
++import java.io.IOException
++import java.io.InputStream
++import java.io.OutputStream
++import java.net.InetAddress
++import java.net.InetSocketAddress
++import java.net.ServerSocket
++import java.net.Socket
++import java.util.concurrent.Executors
++import java.util.concurrent.TimeUnit
++import kotlinx.coroutines.CoroutineScope
++import kotlinx.coroutines.runBlocking
++import kotlinx.coroutines.sync.Mutex
++import kotlinx.coroutines.sync.withLock
++import okhttp3.MediaType.Companion.toMediaTypeOrNull
++import okhttp3.OkHttpClient
++import okhttp3.Request
++import okhttp3.RequestBody.Companion.toRequestBody
++import org.json.JSONArray
++import org.json.JSONObject
++
++/**
++ * Minimal OpenAI-compatible HTTP gateway in front of the on-device backend.
++ *
++ * Why a gateway instead of serving from the native process: the backend serves
++ * exactly one model per process and only while it is running. Clients need a
++ * port that stays open, that can select a model, and that can *load* the model
++ * on demand — i.e. process lifecycle control, which only the Kotlin side has.
++ *
++ * Deliberately a subset of the OpenAI surface:
++ *  - `model` selects among the downloaded models (switching restarts the process)
++ *  - single concurrency: while a generation is running, other calls get 429
++ *  - `n` is fixed to 1, `response_format` is always `b64_json`
++ *  - the requested `size` is snapped to what the backend format supports
++ */
++class ApiHttpServer(
++    private val context: Context,
++    private val prefs: ApiPrefs,
++    private val backend: ApiBackend,
++    private val scope: CoroutineScope,
++) {
++    private var serverSocket: ServerSocket? = null
++    private var acceptThread: Thread? = null
++    @Volatile
++    private var running = false
++
++    private val workers = Executors.newCachedThreadPool()
++
++    // Serializes requests end-to-end (load + generate). `inferring` lets a new
++    // request tell "another one is actually generating" (429) from "one is
++    // merely loading the model" (queue up and wait).
++    private val gate = Mutex()
++
++    @Volatile
++    private var inferring = false
++
++    private val client = OkHttpClient.Builder()
++        .connectTimeout(10, TimeUnit.SECONDS)
++        // Generation has no upper bound on read: a DiT package can take
++        // minutes on the first run, and cutting the socket off mid-way would
++        // leave the backend busy with nobody to deliver to.
++        .readTimeout(0, TimeUnit.MILLISECONDS)
++        .writeTimeout(30, TimeUnit.SECONDS)
++        .build()
++
++    /** The address the socket actually bound to, for the UI to display. */
++    var boundAddress: String = ""
++        private set
++
++    /**
++     * Binds and starts accepting. Returns null on success or an error message.
++     *
++     * Auth rule: with no API key the server is loopback-only, no matter what
++     * the LAN toggle says. An unauthenticated port on the LAN would let anyone
++     * in the subnet burn the NPU.
++     */
++    fun start(): String? {
++        if (running) return null
++        val lanAllowed =
++            prefs.apiKey.isNotBlank() && LocalNetworkPermission.isGranted(context)
++        val host = if (lanAllowed) "0.0.0.0" else "127.0.0.1"
++        val port = prefs.port
++        return try {
++            val socket = ServerSocket()
++            socket.reuseAddress = true
++            socket.bind(InetSocketAddress(InetAddress.getByName(host), port), 16)
++            serverSocket = socket
++            running = true
++            boundAddress = if (lanAllowed) "http://0.0.0.0:$port" else "http://127.0.0.1:$port"
++            acceptThread = Thread({ acceptLoop(socket) }, "api-accept").apply {
++                isDaemon = true
++                start()
++            }
++            Log.i(TAG, "API server listening on $host:$port")
++            null
++        } catch (e: Exception) {
++            running = false
++            serverSocket = null
++            Log.e(TAG, "bind $host:$port failed", e)
++            "cannot bind port $port: ${e.message}"
++        }
++    }
++
++    fun stop() {
++        running = false
++        runCatching { serverSocket?.close() }
++        serverSocket = null
++        acceptThread = null
++        workers.shutdownNow()
++    }
++
++    private fun acceptLoop(socket: ServerSocket) {
++        while (running) {
++            val incoming = try {
++                socket.accept()
++            } catch (e: IOException) {
++                if (running) Log.w(TAG, "accept failed", e)
++                break
++            }
++            workers.execute {
++                try {
++                    handle(incoming)
++                } catch (e: Exception) {
++                    Log.w(TAG, "request failed", e)
++                } finally {
++                    runCatching { incoming.close() }
++                }
++            }
++        }
++    }
++
++    private fun handle(socket: Socket) {
++        socket.soTimeout = SOCKET_TIMEOUT_MS
++        val input = BufferedInputStream(socket.getInputStream())
++        val output = BufferedOutputStream(socket.getOutputStream())
++
++        val requestLine = readLine(input) ?: return
++        val parts = requestLine.split(' ')
++        if (parts.size < 2) return respondError(output, 400, "malformed request line")
++        val method = parts[0].uppercase()
++        val target = parts[1]
++        val path = target.substringBefore('?')
++
++        val headers = mutableMapOf<String, String>()
++        while (true) {
++            val line = readLine(input) ?: break
++            if (line.isEmpty()) break
++            val colon = line.indexOf(':')
++            if (colon > 0) {
++                headers[line.substring(0, colon).trim().lowercase()] =
++                    line.substring(colon + 1).trim()
++            }
++        }
++
++        val bodyLength = headers["content-length"]?.toIntOrNull() ?: 0
++        val body = if (bodyLength > 0) {
++            val buffer = ByteArray(bodyLength)
++            readFully(input, buffer)
++            String(buffer, Charsets.UTF_8)
++        } else {
++            ""
++        }
++
++        if (method == "OPTIONS") {
++            return respondEmpty(output, 204)
++        }
++
++        // Health is unauthenticated so a client can tell "port open" from
++        // "wrong key" instead of just seeing 401.
++        if (path == "/health" || path == "/v1/health") {
++            return respondJson(
++                output,
++                200,
++                JSONObject().put("status", "ok").put("inferring", inferring),
++            )
++        }
++
++        if (!authorized(headers)) {
++            return respondError(
++                output,
++                401,
++                "invalid api key",
++                type = "invalid_request_error",
++                code = "invalid_api_key",
++            )
++        }
++
++        when {
++            method == "GET" && path == "/v1/models" -> respondJson(output, 200, listModels())
++            method == "POST" && path == "/v1/images/generations" ->
++                handleGeneration(output, body)
++            method == "POST" && path == "/v1/chat/completions" -> respondError(
++                output,
++                501,
++                "vision backend not built into this APK yet; the API server can only " +
++                    "generate images in this build",
++                type = "server_error",
++                code = "vision_not_available",
++            )
++            else -> respondError(output, 404, "unknown endpoint: $method $path")
++        }
++    }
++
++    // ---------------------------------------------------------------- models
++
++    private fun installedModels(): List<Model> {
++        val repository = ModelRepository.getInstance(context)
++        runBlocking { repository.ensureLoaded() }
++        return repository.models.filter { it.isDownloaded }
++    }
++
++    private fun listModels(): JSONObject {
++        val data = JSONArray()
++        val created = System.currentTimeMillis() / 1000
++        for (model in installedModels()) {
++            data.put(
++                JSONObject()
++                    .put("id", model.id)
++                    .put("object", "model")
++                    .put("created", created)
++                    .put("owned_by", "localdream")
++                    .put("tags", JSONArray(prefs.tagsOf(model.id)))
++                    .put("kind", if ("vision" in prefs.tagsOf(model.id)) "vision" else "image"),
++            )
++        }
++        return JSONObject().put("object", "list").put("data", data)
++    }
++
++    // ------------------------------------------------------------ generation
++
++    private fun handleGeneration(output: OutputStream, body: String) {
++        val request = try {
++            JSONObject(body)
++        } catch (e: Exception) {
++            return respondError(output, 400, "invalid JSON body: ${e.message}")
++        }
++
++        val prompt = request.optString("prompt")
++        if (prompt.isBlank()) return respondError(output, 400, "'prompt' is required")
++
++        val requestedModel = request.optString("model")
++        val models = installedModels()
++        if (models.isEmpty()) {
++            return respondError(output, 404, "no model is downloaded on this device")
++        }
++        val model = when {
++            requestedModel.isBlank() -> prefs.defaultModelId
++                .takeIf { id -> models.any { it.id == id } }
++                ?: models.first()
++            else -> models.firstOrNull { it.id == requestedModel }
++                ?: return respondError(
++                    output,
++                    404,
++                    "model '$requestedModel' is not downloaded; see GET /v1/models",
++                    code = "model_not_found",
++                )
++        }
++        // Vision-tagged entries cannot render, and an image model asked to
++        // answer a chat request is a client bug worth reporting plainly.
++        if ("vision" in prefs.tagsOf(model.id)) {
++            return respondError(
++                output,
++                400,
++                "model '${model.id}' is tagged for vision; use /v1/chat/completions",
++            )
++        }
++
++        val (width, height) = parseSize(request.optString("size", "1024x1024"))
++        val steps = request.optInt("steps", model.defaults.steps.toInt()).coerceIn(1, 100)
++        val cfg = request.optDouble("cfg", model.defaults.cfg.toDouble()).toFloat()
++
++        if (inferring) {
++            return respondArrayBusy(output)
++        }
++
++        // Blocks until any in-flight *load* completes; a second generation can
++        // never overlap because `inferring` covers the whole native call.
++        gate.withLock {
++            val loadingError = runBlocking { backend.ensure(model, width, height) }
++            if (loadingError != null) {
++                return respondError(output, 503, loadingError, type = "server_error")
++            }
++            val payload = JSONObject().apply {
++                put("prompt", prompt)
++                put(
++                    "negative_prompt",
++                    request.optString("negative_prompt", model.defaults.negativePrompt),
++                )
++                put("steps", steps)
++                put("cfg", cfg)
++                put("width", width)
++                put("height", height)
++                put("scheduler", request.optString("scheduler", model.defaults.scheduler))
++                // PNG is the only wire format the gateway decodes into
++                // base64_json; raw RGB would need re-encoding here anyway.
++                put("output_format", "png")
++                put("preview_format", "raw")
++                if (request.has("seed")) put("seed", request.optLong("seed"))
++            }
++            val started = System.currentTimeMillis()
++            val encoded = try {
++                inferring = true
++                generateBlocking(payload)
++            } catch (e: Exception) {
++                Log.e(TAG, "generation failed", e)
++                return respondError(output, 500, e.message ?: "generation failed", type = "server_error")
++            } finally {
++                inferring = false
++            }
++            if (encoded == null) {
++                return respondError(output, 500, "backend returned no image", type = "server_error")
++            }
++            backend.touch()
++            recordHistory(model, encoded, prompt, steps, cfg, width, height)
++            Log.i(TAG, "generated ${model.id} in ${System.currentTimeMillis() - started}ms")
++            respondJson(
++                output,
++                200,
++                JSONObject()
++                    .put("created", System.currentTimeMillis() / 1000)
++                    .put("model", model.id)
++                    .put(
++                        "data",
++                        JSONArray().put(
++                            JSONObject()
++                                .put("b64_json", encoded)
++                                .put("revised_prompt", prompt),
++                        ),
++                    ),
++            )
++        }
++    }
++
++    /** POSTs /generate and returns the base64 of the final image. */
++    private fun generateBlocking(payload: JSONObject): String? {
++        val request = Request.Builder()
++            .url("http://127.0.0.1:$BACKEND_PORT/generate")
++            .post(payload.toString().toRequestBody("application/json".toMediaTypeOrNull()))
++            .build()
++
++        client.newCall(request).execute().use { response ->
++            if (!response.isSuccessful) {
++                throw IOException("backend refused the request: HTTP ${response.code}")
++            }
++            val source = response.body?.source() ?: throw IOException("empty backend response")
++            while (true) {
++                val line = source.readUtf8Line() ?: break
++                if (!line.startsWith("data: ")) continue
++                val data = line.substring(6).trim()
++                if (data == "[DONE]") break
++                val event = JSONObject(data)
++                if (event.optString("type") == "complete") {
++                    return event.optString("image").takeIf { it.isNotEmpty() }
++                }
++                if (event.optString("type") == "error") {
++                    throw IOException(event.optString("message", "backend error"))
++                }
++            }
++            return null
++        }
++    }
++
++    /**
++     * Mirrors a UI generation into the normal history list, so images made over
++     * the API are visible and re-usable in the app. Failures here must never
++     * fail the request — the client already has its image.
++     */
++    private fun recordHistory(
++        model: Model,
++        encoded: String,
++        prompt: String,
++        steps: Int,
++        cfg: Float,
++        width: Int,
++        height: Int,
++    ) {
++        runCatching {
++            val bytes = android.util.Base64.decode(encoded, android.util.Base64.DEFAULT)
++            val bitmap = android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
++                ?: return
++            runBlocking {
++                HistoryManager(context).saveGeneratedImage(
++                    modelId = model.id,
++                    bitmap = bitmap,
++                    params = GenerationParameters(
++                        steps = steps,
++                        cfg = cfg,
++                        seed = null,
++                        prompt = prompt,
++                        negativePrompt = model.defaults.negativePrompt,
++                        generationTime = null,
++                        width = width,
++                        height = height,
++                        runOnCpu = false,
++                        denoiseStrength = 0f,
++                        useOpenCL = false,
++                        scheduler = model.defaults.scheduler,
++                        mode = GenerationMode.TXT2IMG,
++                    ),
++                    mode = GenerationMode.TXT2IMG,
++                )
++            }
++        }.onFailure { Log.w(TAG, "history write failed", it) }
++    }
++
++    // -------------------------------------------------------------- plumbing
++
++    private fun authorized(headers: Map<String, String>): Boolean {
++        val key = prefs.apiKey
++        if (key.isBlank()) return true
++        val bearer = headers["authorization"]?.removePrefix("Bearer ")?.trim()
++        return bearer == key || headers["x-api-key"] == key
++    }
++
++    /** "1024x1024", "1024", or "1024 x 768" -> clamped, 64-aligned pair. */
++    private fun parseSize(raw: String): Pair<Int, Int> {
++        val cleaned = raw.lowercase().replace(" ", "")
++        val parts = cleaned.split('x')
++        val w = parts.getOrNull(0)?.toIntOrNull() ?: 1024
++        val h = parts.getOrNull(1)?.toIntOrNull() ?: w
++        fun snap(value: Int): Int = ((value.coerceIn(256, 2048) + 32) / 64) * 64
++        return snap(w) to snap(h)
++    }
++
++    private fun respondArrayBusy(output: OutputStream) {
++        val body = JSONObject().put(
++            "error",
++            JSONObject()
++                .put("message", "model busy: another generation is already running on this " +
++                    "device; retry when it finishes")
++                .put("type", "rate_limit_error")
++                .put("code", "model_busy"),
++        )
++        val bytes = body.toString().toByteArray()
++        val header = buildString {
++            append("HTTP/1.1 429 Too Many Requests\r\n")
++            append("Content-Type: application/json; charset=utf-8\r\n")
++            append("Retry-After: 5\r\n")
++            append("Content-Length: ${bytes.size}\r\n")
++            append("Access-Control-Allow-Origin: *\r\n")
++            append("Connection: close\r\n\r\n")
++        }
++        output.write(header.toByteArray())
++        output.write(bytes)
++        output.flush()
++    }
++
++    private fun respondError(
++        output: OutputStream,
++        status: Int,
++        message: String,
++        type: String = "invalid_request_error",
++        code: String? = null,
++    ) {
++        val error = JSONObject().put("message", message).put("type", type)
++        if (code != null) error.put("code", code)
++        respondJson(output, status, JSONObject().put("error", error))
++    }
++
++    private fun respondJson(output: OutputStream, status: Int, body: JSONObject) {
++        respondBytes(output, status, "application/json; charset=utf-8", body.toString().toByteArray())
++    }
++
++    private fun respondEmpty(output: OutputStream, status: Int) {
++        respondBytes(output, status, "text/plain", ByteArray(0))
++    }
++
++    private fun respondBytes(output: OutputStream, status: Int, contentType: String, body: ByteArray) {
++        val header = buildString {
++            append("HTTP/1.1 $status ${reason(status)}\r\n")
++            append("Content-Type: $contentType\r\n")
++            append("Content-Length: ${body.size}\r\n")
++            append("Access-Control-Allow-Origin: *\r\n")
++            append("Access-Control-Allow-Headers: authorization, content-type, x-api-key\r\n")
++            append("Connection: close\r\n\r\n")
++        }
++        output.write(header.toByteArray())
++        if (body.isNotEmpty()) output.write(body)
++        output.flush()
++    }
++
++    private fun reason(status: Int): String = when (status) {
++        200 -> "OK"
++        204 -> "No Content"
++        400 -> "Bad Request"
++        401 -> "Unauthorized"
++        404 -> "Not Found"
++        429 -> "Too Many Requests"
++        500 -> "Internal Server Error"
++        501 -> "Not Implemented"
++        503 -> "Service Unavailable"
++        else -> "Error"
++    }
++
++    private fun readLine(input: InputStream): String? {
++        val builder = StringBuilder()
++        while (true) {
++            val byte = input.read()
++            if (byte == -1) return if (builder.isEmpty()) null else builder.toString()
++            if (byte == '\n'.code) return builder.toString().trimEnd('\r')
++            builder.append(byte.toChar())
++            if (builder.length > MAX_LINE_BYTES) return builder.toString()
++        }
++    }
++
++    private fun readFully(input: InputStream, buffer: ByteArray) {
++        var offset = 0
++        while (offset < buffer.size) {
++            val read = input.read(buffer, offset, buffer.size - offset)
++            if (read <= 0) break
++            offset += read
++        }
++    }
++
++    companion object {
++        private const val TAG = "ApiHttpServer"
++
++        /** Fixed native port owned by BackendService. */
++        const val BACKEND_PORT = 8081
++
++        private const val SOCKET_TIMEOUT_MS = 30_000
++        private const val MAX_LINE_BYTES = 16 * 1024
++    }
++}
+diff --git a/app/src/main/java/io/github/xororz/localdream/api/ApiPrefs.kt b/app/src/main/java/io/github/xororz/localdream/api/ApiPrefs.kt
+new file mode 100644
+index 0000000..e08a998
+--- /dev/null
++++ b/app/src/main/java/io/github/xororz/localdream/api/ApiPrefs.kt
+@@ -0,0 +1,111 @@
++package io.github.xororz.localdream.api
++
++import android.content.Context
++
++/**
++ * Persisted configuration for the local OpenAI-compatible API server.
++ *
++ * Kept in its own SharedPreferences file (committed synchronously, so the value
++ * survives an immediate process death right after the user toggles the switch)
++ * instead of the DataStore used for generation params, whose writes are async
++ * and flow-based — the HTTP layer needs plain blocking reads on worker threads.
++ */
++class ApiPrefs(context: Context) {
++    private val prefs =
++        context.applicationContext.getSharedPreferences(NAME, Context.MODE_PRIVATE)
++
++    /** Master switch. When false the server is not bound and no port is open. */
++    var enabled: Boolean
++        get() = prefs.getBoolean(KEY_ENABLED, false)
++        set(value) = prefs.edit().putBoolean(KEY_ENABLED, value).commit()
++
++    /** TCP port the gateway listens on. 8080 keeps clear of the backend's 8081. */
++    var port: Int
++        get() = prefs.getInt(KEY_PORT, DEFAULT_PORT).coerceIn(1024, 65535)
++        set(value) = prefs.edit().putInt(KEY_PORT, value.coerceIn(1024, 65535)).commit()
++
++    /**
++     * Bearer token clients must present. Empty means "no authentication", which
++     * is only sensible on loopback; the LAN bind warns in the UI instead.
++     */
++    var apiKey: String
++        get() = prefs.getString(KEY_API_KEY, "") ?: ""
++        set(value) = prefs.edit().putString(KEY_API_KEY, value.trim()).commit()
++
++    /**
++     * How long a model stays resident after its last completed call. A new
++     * request inside this window reuses the already-loaded model; past it the
++     * backend process is torn down and the NPU memory released.
++     */
++    var idleSeconds: Int
++        get() = prefs.getInt(KEY_IDLE_SECONDS, DEFAULT_IDLE_SECONDS).coerceIn(1, 3600)
++        set(value) = prefs.edit().putInt(KEY_IDLE_SECONDS, value.coerceIn(1, 3600)).commit()
++
++    /**
++     * Upstream OpenAI-compatible VLM endpoint for /v1/chat/completions. This
++     * build's image models are text-to-image only (Qwen-Image is a DiT, its
++     * vision tower is only used to encode reference images for editing), so
++     * image understanding has to come from a real VLM. Empty disables the
++     * route with an explanatory error instead of a silent failure.
++     */
++    var visionBaseUrl: String
++        get() = prefs.getString(KEY_VISION_BASE_URL, "") ?: ""
++        set(value) = prefs.edit().putString(KEY_VISION_BASE_URL, value.trim()).commit()
++
++    var visionApiKey: String
++        get() = prefs.getString(KEY_VISION_API_KEY, "") ?: ""
++        set(value) = prefs.edit().putString(KEY_VISION_API_KEY, value.trim()).commit()
++
++    /** Model used when a request omits "model"; blank means "first installed". */
++    var defaultModelId: String
++        get() = prefs.getString(KEY_DEFAULT_MODEL, "") ?: ""
++        set(value) = prefs.edit().putString(KEY_DEFAULT_MODEL, value.trim()).commit()
++
++    /**
++     * Per-model tags shown by GET /v1/models, e.g. ["image"] or ["vision"].
++     * Stored as one JSON object so the whole table is written atomically.
++     */
++    fun tagsOf(modelId: String): List<String> {
++        val raw = prefs.getString(KEY_MODEL_TAGS, null) ?: return listOf(DEFAULT_TAG)
++        return runCatching {
++            val entry = org.json.JSONObject(raw).optJSONArray(modelId) ?: return listOf(DEFAULT_TAG)
++            (0 until entry.length()).map { entry.optString(it) }.filter { it.isNotBlank() }
++        }.getOrDefault(listOf(DEFAULT_TAG))
++    }
++
++    fun setTags(modelId: String, tags: List<String>) {
++        val raw = prefs.getString(KEY_MODEL_TAGS, null)
++        val table = runCatching { org.json.JSONObject(raw ?: "{}") }.getOrDefault(org.json.JSONObject())
++        table.put(modelId, org.json.JSONArray(tags))
++        prefs.edit().putString(KEY_MODEL_TAGS, table.toString()).commit()
++    }
++
++    fun aliasOf(modelId: String): String =
++        prefs.getString("$KEY_MODEL_ALIAS$modelId", "") ?: ""
++
++    fun setAlias(modelId: String, alias: String) {
++        prefs.edit().putString("$KEY_MODEL_ALIAS$modelId", alias.trim()).commit()
++    }
++
++    companion object {
++        const val NAME = "api_server_prefs"
++        const val DEFAULT_PORT = 8080
++
++        /** Default tag for an untagged model: it renders images. */
++        const val DEFAULT_TAG = "image"
++        // Unloading costs a full process cold start (the NPU weights are re-read
++        // and re-uploaded), so a one-minute tail is the sweet spot: it covers
++        // "generate another one" without keeping the model resident all day.
++        const val DEFAULT_IDLE_SECONDS = 60
++
++        private const val KEY_ENABLED = "api_enabled"
++        private const val KEY_PORT = "api_port"
++        private const val KEY_API_KEY = "api_key"
++        private const val KEY_IDLE_SECONDS = "api_idle_seconds"
++        private const val KEY_VISION_BASE_URL = "api_vision_base_url"
++        private const val KEY_VISION_API_KEY = "api_vision_api_key"
++        private const val KEY_DEFAULT_MODEL = "api_default_model"
++        private const val KEY_MODEL_TAGS = "api_model_tags"
++        private const val KEY_MODEL_ALIAS = "api_model_alias_"
++    }
++}
+diff --git a/app/src/main/java/io/github/xororz/localdream/navigation/Navigation.kt b/app/src/main/java/io/github/xororz/localdream/navigation/Navigation.kt
+index 931e84f..5fc9b58 100644
+--- a/app/src/main/java/io/github/xororz/localdream/navigation/Navigation.kt
++++ b/app/src/main/java/io/github/xororz/localdream/navigation/Navigation.kt
+@@ -23,4 +23,9 @@ sealed class Screen(val route: String) {
+     object History : Screen("history")
+ 
+     object RemoteLink : Screen("remote_link")
++
++    // Local OpenAI-compatible API server. Sibling of RemoteLink on purpose:
++    // device interconnection and the API service are two ways to reach this
++    // phone from outside, so they sit at the same level of the menu.
++    object ApiServer : Screen("api_server")
+ }
+diff --git a/app/src/main/java/io/github/xororz/localdream/service/ApiServerService.kt b/app/src/main/java/io/github/xororz/localdream/service/ApiServerService.kt
+new file mode 100644
+index 0000000..a1b387a
+--- /dev/null
++++ b/app/src/main/java/io/github/xororz/localdream/service/ApiServerService.kt
+@@ -0,0 +1,213 @@
++package io.github.xororz.localdream.api
++
++import android.app.Notification
++import android.app.NotificationChannel
++import android.app.NotificationManager
++import android.app.PendingIntent
++import android.app.Service
++import android.content.Context
++import android.content.Intent
++import android.os.IBinder
++import android.util.Log
++import androidx.core.app.NotificationCompat
++import io.github.xororz.localdream.R
++import io.github.xororz.localdream.service.BackendService
++import kotlinx.coroutines.CoroutineScope
++import kotlinx.coroutines.Dispatchers
++import kotlinx.coroutines.SupervisorJob
++import kotlinx.coroutines.cancel
++import kotlinx.coroutines.flow.MutableStateFlow
++import kotlinx.coroutines.flow.StateFlow
++
++/**
++ * Keeps the local OpenAI-compatible API alive independently of any screen.
++ *
++ * Two processes are involved and this service owns both:
++ *  - the native generation backend (through [BackendService], started on
++ *    demand per request and unloaded after the idle window)
++ *  - the HTTP gateway ([ApiHttpServer]) which must stay bound so a request can
++ *    arrive when nothing is loaded yet — that is the whole point of "load on
++ *    use"
++ *
++ * The service is started while the app is in the foreground, which is what lets
++ * it promote [BackendService] to a foreground service up front; after that,
++ * network arrivals can deliver plain `startService` commands to it, avoiding
++ * Android 12+'s background-FGS restrictions on the actual model start.
++ */
++class ApiServerService : Service() {
++    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
++
++    private lateinit var prefs: ApiPrefs
++    private lateinit var backend: ApiBackend
++    private var server: ApiHttpServer? = null
++
++    override fun onCreate() {
++        super.onCreate()
++        createNotificationChannel()
++        prefs = ApiPrefs(this)
++    }
++
++    override fun onBind(intent: Intent?): IBinder? = null
++
++    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
++        startForeground(NOTIFICATION_ID, buildNotification("Starting…"))
++        when (intent?.action) {
++            ACTION_STOP -> {
++                shutdown()
++                stopSelfResult(startId)
++                return START_NOT_STICKY
++            }
++
++            ACTION_RESTART -> {
++                // Same command path as a fresh start, but the old socket must go
++                // first so a changed port is actually rebound.
++                shutdown()
++                val error = ensureServer()
++                if (error != null) {
++                    _lastError.value = error
++                    stopSelfResult(startId)
++                    return START_NOT_STICKY
++                }
++                isRunning.value = true
++            }
++
++            else -> {
++                val error = ensureServer()
++                if (error != null) {
++                    _lastError.value = error
++                    shutdown()
++                    stopSelfResult(startId)
++                    return START_NOT_STICKY
++                }
++                prefs.enabled = true
++                isRunning.value = true
++            }
++        }
++        return START_STICKY
++    }
++
++    /**
++     * Binds the gateway if it is not already up. Returns null on success or a
++     * user-facing error string.
++     */
++    private fun ensureServer(): String? {
++        val existing = server
++        if (existing != null && isRunning.value) {
++            updateNotification(existing.boundAddress)
++            return null
++        }
++
++        // Promote the backend service to a foreground service while we are
++        // still in a foreground start, then keep it alive between requests.
++        BackendService.apiKeepAlive.value = true
++        runCatching {
++            startForegroundService(
++                Intent(this, BackendService::class.java)
++                    .setAction(BackendService.ACTION_STANDBY),
++            )
++        }.onFailure { Log.w(TAG, "backend standby failed", it) }
++
++        backend = ApiBackend(this, scope, prefs)
++        val created = ApiHttpServer(this, prefs, backend, scope)
++        val error = created.start()
++        if (error != null) {
++            _lastError.value = error
++            BackendService.apiKeepAlive.value = false
++            return error
++        }
++        server = created
++        address.value = created.boundAddress
++        updateNotification(created.boundAddress)
++        return null
++    }
++
++    private fun shutdown() {
++        server?.stop()
++        server = null
++        if (::backend.isInitialized) backend.shutdown()
++        BackendService.apiKeepAlive.value = false
++        isRunning.value = false
++        address.value = ""
++        stopForeground(STOP_FOREGROUND_REMOVE)
++    }
++
++    override fun onDestroy() {
++        shutdown()
++        scope.cancel()
++        super.onDestroy()
++    }
++
++    // ----------------------------------------------------------- notification
++
++    private fun createNotificationChannel() {
++        val channel = NotificationChannel(
++            CHANNEL_ID,
++            "Local API Server",
++            NotificationManager.IMPORTANCE_LOW,
++        )
++        (getSystemService(NOTIFICATION_SERVICE) as NotificationManager)
++            .createNotificationChannel(channel)
++    }
++
++    private fun buildNotification(text: String): Notification {
++        val openApp = packageManager.getLaunchIntentForPackage(packageName)?.apply {
++            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_NEW_TASK
++        }
++        val pendingIntent = openApp?.let {
++            PendingIntent.getActivity(this, 0, it, PendingIntent.FLAG_IMMUTABLE)
++        }
++        return NotificationCompat.Builder(this, CHANNEL_ID)
++            .setContentTitle(getString(R.string.api_notification_title))
++            .setContentText(text)
++            .setSmallIcon(R.drawable.ic_launcher_monochrome)
++            .apply { if (pendingIntent != null) setContentIntent(pendingIntent) }
++            .setOngoing(true)
++            .build()
++    }
++
++    private fun updateNotification(text: String) {
++        runCatching {
++            (getSystemService(NOTIFICATION_SERVICE) as NotificationManager)
++                .notify(NOTIFICATION_ID, buildNotification(text))
++        }
++    }
++
++    companion object {
++        private const val TAG = "ApiServerService"
++        private const val CHANNEL_ID = "api_server_channel"
++        private const val NOTIFICATION_ID = 3
++
++        const val ACTION_START = "io.github.xororz.localdream.API_START"
++        const val ACTION_STOP = "io.github.xororz.localdream.API_STOP"
++        const val ACTION_RESTART = "io.github.xororz.localdream.API_RESTART"
++
++        private val _isRunning = MutableStateFlow(false)
++        val isRunning: StateFlow<Boolean> = _isRunning
++
++        private val _address = MutableStateFlow("")
++        val address: StateFlow<String> = _address
++
++        private val _lastError = MutableStateFlow<String?>(null)
++        val lastError: StateFlow<String?> = _lastError
++
++        fun start(context: Context) {
++            _lastError.value = null
++            context.startForegroundService(
++                Intent(context, ApiServerService::class.java).setAction(ACTION_START),
++            )
++        }
++
++        fun stop(context: Context) {
++            context.startService(
++                Intent(context, ApiServerService::class.java).setAction(ACTION_STOP),
++            )
++        }
++
++        /** Rebinds the gateway so a changed port or key takes effect at once. */
++        fun restart(context: Context) {
++            context.startForegroundService(
++                Intent(context, ApiServerService::class.java).setAction(ACTION_RESTART),
++            )
++        }
++    }
++}
+diff --git a/app/src/main/java/io/github/xororz/localdream/service/BackendService.kt b/app/src/main/java/io/github/xororz/localdream/service/BackendService.kt
+index a2e9311..1f07c12 100644
+--- a/app/src/main/java/io/github/xororz/localdream/service/BackendService.kt
++++ b/app/src/main/java/io/github/xororz/localdream/service/BackendService.kt
+@@ -134,6 +134,13 @@ class BackendService : Service() {
+ 
+         val servingResolution: StateFlow<Pair<Int, Int>?> = StateHolder._servingResolution
+ 
++        // Set while the local API server owns the backend. The gateway starts
++        // this service from a network request later on, so the service must not
++        // tear itself down between requests — mirroring host mode, which keeps
++        // one live foreground service around to receive plain startService()
++        // commands that Android 12+ would otherwise block.
++        val apiKeepAlive = MutableStateFlow(false)
++
+         private fun updateState(state: BackendState) {
+             StateHolder._backendState.value = state
+         }
+@@ -276,7 +283,9 @@ class BackendService : Service() {
+                 // promoting a freshly started service to the foreground from
+                 // that state. Keeping this one alive makes those commands
+                 // plain startService() deliveries to a live FGS.
+-                if (!RemoteHostService.isRunning.value && stopSelfResult(startId)) {
++                if (!RemoteHostService.isRunning.value && !apiKeepAlive.value &&
++                    stopSelfResult(startId)
++                ) {
+                     stopForeground(STOP_FOREGROUND_REMOVE)
+                 }
+             }
+diff --git a/app/src/main/java/io/github/xororz/localdream/ui/screens/ApiServerScreen.kt b/app/src/main/java/io/github/xororz/localdream/ui/screens/ApiServerScreen.kt
+new file mode 100644
+index 0000000..b57b9b2
+--- /dev/null
++++ b/app/src/main/java/io/github/xororz/localdream/ui/screens/ApiServerScreen.kt
+@@ -0,0 +1,252 @@
++package io.github.xororz.localdream.ui.screens
++
++import androidx.compose.foundation.background
++import androidx.compose.foundation.layout.Arrangement
++import androidx.compose.foundation.layout.Column
++import androidx.compose.foundation.layout.Row
++import androidx.compose.foundation.layout.Spacer
++import androidx.compose.foundation.layout.fillMaxSize
++import androidx.compose.foundation.layout.fillMaxWidth
++import androidx.compose.foundation.layout.height
++import androidx.compose.foundation.layout.padding
++import androidx.compose.foundation.layout.size
++import androidx.compose.foundation.layout.width
++import androidx.compose.foundation.lazy.LazyColumn
++import androidx.compose.foundation.lazy.items
++import androidx.compose.material.icons.Icons
++import androidx.compose.material.icons.automirrored.filled.ArrowBack
++import androidx.compose.material3.AssistChip
++import androidx.compose.material3.Card
++import androidx.compose.material3.CardDefaults
++import androidx.compose.material3.ExperimentalMaterial3Api
++import androidx.compose.material3.HorizontalDivider
++import androidx.compose.material3.Icon
++import androidx.compose.material3.IconButton
++import androidx.compose.material3.MaterialTheme
++import androidx.compose.material3.OutlinedTextField
++import androidx.compose.material3.Scaffold
++import androidx.compose.material3.Switch
++import androidx.compose.material3.Text
++import androidx.compose.material3.TopAppBar
++import androidx.compose.runtime.Composable
++import androidx.compose.runtime.collectAsState
++import androidx.compose.runtime.LaunchedEffect
++import androidx.compose.runtime.getValue
++import androidx.compose.runtime.mutableStateOf
++import androidx.compose.runtime.remember
++import androidx.compose.runtime.saveable.rememberSaveable
++import androidx.compose.runtime.setValue
++import androidx.compose.ui.Alignment
++import androidx.compose.ui.Modifier
++import androidx.compose.ui.platform.LocalContext
++import androidx.compose.ui.text.font.FontWeight
++import androidx.compose.ui.text.input.PasswordVisualTransformation
++import androidx.compose.ui.unit.dp
++import androidx.navigation.NavController
++import io.github.xororz.localdream.api.ApiPrefs
++import io.github.xororz.localdream.data.ModelRepository
++import io.github.xororz.localdream.navigation.popBackStackIfResumed
++import io.github.xororz.localdream.service.ApiServerService
++
++/**
++ * Entry point for the local OpenAI-compatible API.
++ *
++ * Everything here is a live binding of [ApiPrefs]: the master switch starts or
++ * stops [ApiServerService], while port and API key take effect through a
++ * restart so a stale socket never keeps answering on the old settings.
++ */
++@OptIn(ExperimentalMaterial3Api::class)
++@Composable
++fun ApiServerScreen(navController: NavController) {
++    val context = LocalContext.current
++    val prefs = remember { ApiPrefs(context) }
++    val running by ApiServerService.isRunning.collectAsState()
++    val address by ApiServerService.address.collectAsState()
++    val lastError by ApiServerService.lastError.collectAsState()
++
++    var portText by rememberSaveable { mutableStateOf(prefs.port.toString()) }
++    var keyText by rememberSaveable { mutableStateOf(prefs.apiKey) }
++    var idleText by rememberSaveable { mutableStateOf(prefs.idleSeconds.toString()) }
++    var defaultModel by rememberSaveable { mutableStateOf(prefs.defaultModelId) }
++
++    val repository = remember { ModelRepository.getInstance(context) }
++    LaunchedEffect(Unit) { repository.ensureLoaded() }
++    val installed = repository.models.filter { it.isDownloaded }
++
++    Scaffold(
++        topBar = {
++            TopAppBar(
++                title = { Text("本地 API 服务") },
++                navigationIcon = {
++                    IconButton(onClick = { navController.popBackStackIfResumed() }) {
++                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = null)
++                    }
++                },
++            )
++        },
++    ) { padding ->
++        LazyColumn(
++            modifier = Modifier
++                .fillMaxSize()
++                .padding(padding)
++                .padding(horizontal = 16.dp),
++            verticalArrangement = Arrangement.spacedBy(12.dp),
++        ) {
++            item {
++                Row(
++                    verticalAlignment = Alignment.CenterVertically,
++                    modifier = Modifier.fillMaxWidth(),
++                ) {
++                    Column(Modifier.weight(1f)) {
++                        Text("启用 API 服务", style = MaterialTheme.typography.titleMedium)
++                        Text(
++                            if (running) {
++                                "运行中 $address"
++                            } else {
++                                "未运行。开启后客户端可用 OpenAI 兼容接口调用本机模型"
++                            },
++                            style = MaterialTheme.typography.bodySmall,
++                            color = MaterialTheme.colorScheme.onSurfaceVariant,
++                        )
++                    }
++                    Switch(
++                        checked = running,
++                        onCheckedChange = { on ->
++                            if (on) ApiServerService.start(context) else ApiServerService.stop(context)
++                        },
++                    )
++                }
++                lastError?.let {
++                    Text(
++                        "启动失败：$it",
++                        style = MaterialTheme.typography.bodySmall,
++                        color = MaterialTheme.colorScheme.error,
++                    )
++                }
++            }
++
++            item {
++                OutlinedTextField(
++                    value = portText,
++                    onValueChange = { input ->
++                        portText = input.filter { it.isDigit() }.take(5)
++                    },
++                    label = { Text("端口（8081 已被生图后端占用）") },
++                    singleLine = true,
++                    modifier = Modifier.fillMaxWidth(),
++                )
++            }
++
++            item {
++                OutlinedTextField(
++                    value = keyText,
++                    onValueChange = { keyText = it },
++                    label = { Text("API Key（留空则只监听 127.0.0.1）") },
++                    singleLine = true,
++                    visualTransformation = PasswordVisualTransformation(),
++                    modifier = Modifier.fillMaxWidth(),
++                )
++            }
++
++            item {
++                OutlinedTextField(
++                    value = idleText,
++                    onValueChange = { input -> idleText = input.filter { it.isDigit() }.take(4) },
++                    label = { Text("空闲卸载秒数（默认 60）") },
++                    singleLine = true,
++                    modifier = Modifier.fillMaxWidth(),
++                )
++            }
++
++            item {
++                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
++                    androidx.compose.material3.Button(
++                        onClick = {
++                            prefs.port = portText.toIntOrNull() ?: ApiPrefs.DEFAULT_PORT
++                            prefs.apiKey = keyText
++                            prefs.idleSeconds = idleText.toIntOrNull() ?: ApiPrefs.DEFAULT_IDLE_SECONDS
++                            prefs.defaultModelId = defaultModel
++                            ApiServerService.restart(context)
++                        },
++                    ) { Text("保存并重启服务") }
++                }
++            }
++
++            item {
++                HorizontalDivider()
++                Text(
++                    "已下载模型与标签",
++                    style = MaterialTheme.typography.titleMedium,
++                    modifier = Modifier.padding(top = 8.dp),
++                )
++                Text(
++                    "标签只影响 /v1/models 的返回，用来告诉客户端这个模型能做什么。生图模型返回 kind=image，标记为识图的返回 kind=vision。",
++                    style = MaterialTheme.typography.bodySmall,
++                    color = MaterialTheme.colorScheme.onSurfaceVariant,
++                )
++            }
++
++            items(installed, key = { it.id }) { model ->
++                val tags = prefs.tagsOf(model.id)
++                val isVision = "vision" in tags
++                Card(
++                    colors = CardDefaults.cardColors(
++                        containerColor = MaterialTheme.colorScheme.surfaceVariant,
++                    ),
++                    modifier = Modifier.fillMaxWidth(),
++                ) {
++                    Column(Modifier.padding(12.dp)) {
++                        Row(verticalAlignment = Alignment.CenterVertically) {
++                            Column(Modifier.weight(1f)) {
++                                Text(model.name, fontWeight = FontWeight.Medium)
++                                Text(
++                                    model.id,
++                                    style = MaterialTheme.typography.bodySmall,
++                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
++                                )
++                            }
++                            AssistChip(
++                                onClick = {
++                                    prefs.setTags(
++                                        model.id,
++                                        if (isVision) listOf("image") else listOf("vision"),
++                                    )
++                                },
++                                label = { Text(if (isVision) "vision" else "image") },
++                            )
++                        }
++                        Spacer(Modifier.height(4.dp))
++                        Row(
++                            verticalAlignment = Alignment.CenterVertically,
++                            modifier = Modifier.fillMaxWidth(),
++                        ) {
++                            Text(
++                                "设为默认生图模型",
++                                style = MaterialTheme.typography.bodySmall,
++                                modifier = Modifier.weight(1f),
++                            )
++                            Switch(
++                                checked = defaultModel == model.id,
++                                onCheckedChange = { on ->
++                                    defaultModel = if (on) model.id else ""
++                                    prefs.defaultModelId = defaultModel
++                                },
++                            )
++                        }
++                    }
++                }
++            }
++
++            item {
++                Spacer(Modifier.height(24.dp))
++                Text(
++                    "用法：POST /v1/images/generations（model、prompt、size、steps、cfg）；" +
++                        "GET /v1/models；GET /health。当前构建为单并发，正在出图时新请求返回 429。",
++                    style = MaterialTheme.typography.bodySmall,
++                    color = MaterialTheme.colorScheme.onSurfaceVariant,
++                )
++                Spacer(Modifier.height(48.dp))
++            }
++        }
++    }
++}
+diff --git a/app/src/main/java/io/github/xororz/localdream/ui/screens/ModelListScreen.kt b/app/src/main/java/io/github/xororz/localdream/ui/screens/ModelListScreen.kt
+index 2ab7552..2125420 100644
+--- a/app/src/main/java/io/github/xororz/localdream/ui/screens/ModelListScreen.kt
++++ b/app/src/main/java/io/github/xororz/localdream/ui/screens/ModelListScreen.kt
+@@ -1028,6 +1028,16 @@ fun ModelListScreen(navController: NavController, modifier: Modifier = Modifier)
+                                     },
+                                 )
+                             }
++                            DropdownMenuItem(
++                                text = { Text(stringResource(R.string.api_server_entry)) },
++                                leadingIcon = {
++                                    Icon(Icons.Default.Api, contentDescription = null)
++                                },
++                                onClick = {
++                                    menuExpanded = false
++                                    navController.navigate(Screen.ApiServer.route)
++                                },
++                            )
+                             DropdownMenuItem(
+                                 text = { Text(stringResource(R.string.remote_link)) },
+                                 leadingIcon = {
+diff --git a/app/src/main/res/values-zh/strings.xml b/app/src/main/res/values-zh/strings.xml
+index 88d4d64..c709666 100644
+--- a/app/src/main/res/values-zh/strings.xml
++++ b/app/src/main/res/values-zh/strings.xml
+@@ -9,6 +9,8 @@
+     <string name="dmd2_description">融合了 DMD2 LoRA</string>
+     <string name="capture_logs">收集日志</string>
+     <string name="capture_logs_hint">运行模型时收集应用日志，退出后展示</string>
++    <string name="api_server_entry">本地 API 服务</string>
++    <string name="api_notification_title">本地 API 服务运行中</string>
+     <string name="listen_on_all_addresses">允许局域网访问</string>
+     <string name="listen_on_all_addresses_hint">允许同一网络下的其他设备访问后端（端口 8081）。关闭则只接受本机访问。</string>
+     <string name="listen_on_all_addresses_blocked">目前仅限本机访问。允许访问「附近的设备」后将恢复局域网访问。</string>
+diff --git a/app/src/main/res/values/strings.xml b/app/src/main/res/values/strings.xml
+index 560be59..d00b6a9 100644
+--- a/app/src/main/res/values/strings.xml
++++ b/app/src/main/res/values/strings.xml
+@@ -9,6 +9,8 @@
+     <string name="dmd2_description">Merged with DMD2 LoRA</string>
+     <string name="capture_logs">Capture logs</string>
+     <string name="capture_logs_hint">Collect app logs while a model is running, then show them after you exit</string>
++    <string name="api_server_entry">Local API server</string>
++    <string name="api_notification_title">Local API server running</string>
+     <string name="listen_on_all_addresses">Allow LAN access</string>
+     <string name="listen_on_all_addresses_hint">Let other devices on the same network reach the backend (port 8081). Off = local only.</string>
+     <string name="listen_on_all_addresses_blocked">Local access only. Allow Nearby devices to restore LAN access.</string>
+-- 
+2.34.1
+
