@@ -134,6 +134,13 @@ class BackendService : Service() {
 
         val servingResolution: StateFlow<Pair<Int, Int>?> = StateHolder._servingResolution
 
+        // Set while the local API server owns the backend. The gateway starts
+        // this service from a network request later on, so the service must not
+        // tear itself down between requests — mirroring host mode, which keeps
+        // one live foreground service around to receive plain startService()
+        // commands that Android 12+ would otherwise block.
+        val apiKeepAlive = MutableStateFlow(false)
+
         private fun updateState(state: BackendState) {
             StateHolder._backendState.value = state
         }
@@ -276,7 +283,9 @@ class BackendService : Service() {
                 // promoting a freshly started service to the foreground from
                 // that state. Keeping this one alive makes those commands
                 // plain startService() deliveries to a live FGS.
-                if (!RemoteHostService.isRunning.value && stopSelfResult(startId)) {
+                if (!RemoteHostService.isRunning.value && !apiKeepAlive.value &&
+                    stopSelfResult(startId)
+                ) {
                     stopForeground(STOP_FOREGROUND_REMOVE)
                 }
             }

@@ -86,5 +86,14 @@
             android:enabled="true"
             android:exported="false"
             android:foregroundServiceType="dataSync" />
+
+        <!-- Local OpenAI-compatible API: owns the HTTP gateway and drives the
+             generation backend on demand. Same foreground type as the backend
+             it keeps alive. -->
+        <service
+            android:name=".service.ApiServerService"
+            android:enabled="true"
+            android:exported="false"
+            android:foregroundServiceType="dataSync" />
     </application>
 </manifest>

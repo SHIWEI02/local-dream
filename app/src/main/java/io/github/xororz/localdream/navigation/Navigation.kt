@@ -23,4 +23,9 @@ sealed class Screen(val route: String) {
     object History : Screen("history")
 
     object RemoteLink : Screen("remote_link")
+
+    // Local OpenAI-compatible API server. Sibling of RemoteLink on purpose:
+    // device interconnection and the API service are two ways to reach this
+    // phone from outside, so they sit at the same level of the menu.
+    object ApiServer : Screen("api_server")
 }

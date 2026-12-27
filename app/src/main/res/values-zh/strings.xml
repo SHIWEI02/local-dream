@@ -9,6 +9,8 @@
     <string name="dmd2_description">融合了 DMD2 LoRA</string>
     <string name="capture_logs">收集日志</string>
     <string name="capture_logs_hint">运行模型时收集应用日志，退出后展示</string>
+    <string name="api_server_entry">本地 API 服务</string>
+    <string name="api_notification_title">本地 API 服务运行中</string>
     <string name="listen_on_all_addresses">允许局域网访问</string>
     <string name="listen_on_all_addresses_hint">允许同一网络下的其他设备访问后端（端口 8081）。关闭则只接受本机访问。</string>
     <string name="listen_on_all_addresses_blocked">目前仅限本机访问。允许访问「附近的设备」后将恢复局域网访问。</string>

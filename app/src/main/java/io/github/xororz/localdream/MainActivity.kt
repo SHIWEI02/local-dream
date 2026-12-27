@@ -25,6 +25,7 @@ import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
 import io.github.xororz.localdream.data.MigrationState
 import io.github.xororz.localdream.navigation.Screen
+import io.github.xororz.localdream.ui.screens.ApiServerScreen
 import io.github.xororz.localdream.ui.screens.HistoryScreen
 import io.github.xororz.localdream.ui.screens.MigrationScreen
 import io.github.xororz.localdream.ui.screens.ModelListScreen
@@ -205,6 +206,9 @@ private fun AppContent() {
         }
         composable(Screen.RemoteLink.route) {
             RemoteScreen(navController)
+        }
+        composable(Screen.ApiServer.route) {
+            ApiServerScreen(navController)
         }
     }
 }

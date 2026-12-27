@@ -9,6 +9,8 @@
     <string name="dmd2_description">Merged with DMD2 LoRA</string>
     <string name="capture_logs">Capture logs</string>
     <string name="capture_logs_hint">Collect app logs while a model is running, then show them after you exit</string>
+    <string name="api_server_entry">Local API server</string>
+    <string name="api_notification_title">Local API server running</string>
     <string name="listen_on_all_addresses">Allow LAN access</string>
     <string name="listen_on_all_addresses_hint">Let other devices on the same network reach the backend (port 8081). Off = local only.</string>
     <string name="listen_on_all_addresses_blocked">Local access only. Allow Nearby devices to restore LAN access.</string>

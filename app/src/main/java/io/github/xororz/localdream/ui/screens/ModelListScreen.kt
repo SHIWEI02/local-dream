@@ -1029,6 +1029,16 @@ fun ModelListScreen(navController: NavController, modifier: Modifier = Modifier)
                                 )
                             }
                             DropdownMenuItem(
+                                text = { Text(stringResource(R.string.api_server_entry)) },
+                                leadingIcon = {
+                                    Icon(Icons.Default.Api, contentDescription = null)
+                                },
+                                onClick = {
+                                    menuExpanded = false
+                                    navController.navigate(Screen.ApiServer.route)
+                                },
+                            )
+                            DropdownMenuItem(
                                 text = { Text(stringResource(R.string.remote_link)) },
                                 leadingIcon = {
                                     Icon(Icons.Default.Devices, contentDescription = null)
