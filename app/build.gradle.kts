@@ -76,6 +76,8 @@ android {
         }
         debug {
             signingConfig = signingConfigs.getByName("release")
+            // Side-by-side install for API P1 testing without touching the installed release app.
+            applicationIdSuffix = ".apitest"
         }
     }
     compileOptions {
