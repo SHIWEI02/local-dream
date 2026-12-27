@@ -545,4 +545,7 @@
     <string name="model_storage_name_clash">Download 文件夹不区分大小写，以下名称会覆盖其他模型或嵌入：%1$s。请先重命名或删除它们。</string>
     <string name="model_storage_conflict">%1$s 中已存在 %2$s。请删除其中一份后重试。</string>
     <string name="model_storage_moving_blocked">正在移动模型，请在移动完成后重试。</string>
+    <string name="vlm_models">识图</string>
+    <string name="vlm_qwen25_description">本地识图对话（Qwen2.5-VL-3B int4，MNN CPU 引擎）</string>
+    <string name="vlm_models_hint">下载内置 Qwen2.5-VL 3B 包（约 3.1 GB）即可本地识图。若要使用去审查（abliterated）MNN 权重，将转换好的 MNN 模型目录放入 Download/LocalDream/models/&lt;名称&gt;/（含 config.json、llm_config.json、llm.mnn、visual.mnn、tokenizer.txt/.mtok）即可被自动识别。点击已下载的模型进入识图对话，也可通过 /v1/chat/completions 外部调用。</string>
 </resources>

@@ -221,7 +221,9 @@ fun ApiServerScreen(navController: NavController) {
             }
 
             items(installed, key = { it.id }) { model ->
-                val tags = remember(model.id, tagVersion) { prefs.tagsOf(model.id) }
+                val tags = remember(model.id, tagVersion) {
+                    prefs.tagsOf(model.id, if (model.isVlm) "vision" else ApiPrefs.DEFAULT_TAG)
+                }
                 val isVision = "vision" in tags
                 Card(
                     colors = CardDefaults.cardColors(

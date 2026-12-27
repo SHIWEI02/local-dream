@@ -406,19 +406,23 @@ fun ModelListScreen(navController: NavController, modifier: Modifier = Modifier)
         else -> modelRepository.models
     }
     val cpuModels = remember(listedModels, pinnedIds) {
-        PinnedModels.sort(listedModels.filter { it.runOnCpu && !it.isDit }, pinnedIds)
+        PinnedModels.sort(listedModels.filter { it.runOnCpu && !it.isDit && !it.isVlm }, pinnedIds)
     }
     val npuModels = remember(listedModels, pinnedIds) {
-        PinnedModels.sort(listedModels.filter { !it.runOnCpu && !it.isDit }, pinnedIds)
+        PinnedModels.sort(listedModels.filter { !it.runOnCpu && !it.isDit && !it.isVlm }, pinnedIds)
     }
     val ditModels = remember(listedModels, pinnedIds) {
         PinnedModels.sort(listedModels.filter { it.isDit }, pinnedIds)
+    }
+    val vlmModels = remember(listedModels, pinnedIds) {
+        PinnedModels.sort(listedModels.filter { it.isVlm }, pinnedIds)
     }
 
     val tabTitles = listOf(
         stringResource(R.string.cpu_models),
         stringResource(R.string.npu_models),
         stringResource(R.string.dit_models),
+        stringResource(R.string.vlm_models),
     )
 
     val lastViewedPage = remember {
@@ -1113,7 +1117,8 @@ fun ModelListScreen(navController: NavController, modifier: Modifier = Modifier)
                 val models = when (page) {
                     0 -> cpuModels
                     1 -> npuModels
-                    else -> ditModels
+                    2 -> ditModels
+                    else -> vlmModels
                 }
 
                 LazyColumn(
@@ -1137,6 +1142,17 @@ fun ModelListScreen(navController: NavController, modifier: Modifier = Modifier)
                                 accent = true,
                                 onClick = { showCustomNpuModelDialog = true },
                                 modifier = Modifier.fillMaxWidth(),
+                            )
+                        }
+                    }
+
+                    if (page == 3) {
+                        item {
+                            Text(
+                                stringResource(R.string.vlm_models_hint),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.padding(horizontal = 4.dp, vertical = 8.dp),
                             )
                         }
                     }
@@ -1203,6 +1219,8 @@ fun ModelListScreen(navController: NavController, modifier: Modifier = Modifier)
                                 } else {
                                     if (!model.isDownloaded) {
                                         showDownloadConfirm = model
+                                    } else if (model.isVlm) {
+                                        navController.navigate(Screen.VlmChat.createRoute(model.id))
                                     } else {
                                         navController.navigate(Screen.ModelRun.createRoute(model.id))
                                     }

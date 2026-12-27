@@ -61,6 +61,8 @@ class BackendService : Service() {
     companion object {
         private const val TAG = "BackendService"
         private const val EXECUTABLE_NAME = "libstable_diffusion_core.so"
+        private const val VLM_EXECUTABLE_NAME = "libvlm_core.so"
+        const val BACKEND_TYPE_VLM = "vlm"
         const val RUNTIME_DIR = "runtime_libs"
         private const val RUNTIME_VERSION = "qnn_2_51_0_260929"
         private const val RUNTIME_VERSION_FILE = ".runtime_version"
@@ -499,7 +501,10 @@ class BackendService : Service() {
             val nativeDir = applicationInfo.nativeLibraryDir
             val modelsDir = File(Model.getModelsDir(this), modelId)
 
-            val executableFile = File(nativeDir, EXECUTABLE_NAME)
+            val executableFile = File(
+                nativeDir,
+                if (backendType == BACKEND_TYPE_VLM) VLM_EXECUTABLE_NAME else EXECUTABLE_NAME,
+            )
 
             if (!executableFile.exists()) {
                 Log.e(TAG, "error: executable does not exist: ${executableFile.absolutePath}")
@@ -522,6 +527,15 @@ class BackendService : Service() {
                     "--upscaler_mode",
                     "--lib_dir",
                     runtimeDir.absolutePath,
+                    "--port",
+                    "8081",
+                )
+            } else if (backendType == BACKEND_TYPE_VLM) {
+                // Standalone MNN VLM binary: no QNN runtime dir, no diffusion flags.
+                mutableListOf(
+                    executableFile.absolutePath,
+                    "--model_dir",
+                    modelsDir.absolutePath,
                     "--port",
                     "8081",
                 )
@@ -560,11 +574,11 @@ class BackendService : Service() {
                 // in the same backend process.
                 command += listOf("--qnn_lib_dir", runtimeDir.absolutePath)
             } else if (backendType != "sd15cpu" && backendType != "sdxlmnn" &&
-                backendType != BACKEND_TYPE_UPSCALER
+                backendType != BACKEND_TYPE_UPSCALER && backendType != BACKEND_TYPE_VLM
             ) {
                 command += listOf("--lib_dir", runtimeDir.absolutePath)
             }
-            if (!useImg2img && backendType != BACKEND_TYPE_UPSCALER) {
+            if (!useImg2img && backendType != BACKEND_TYPE_UPSCALER && backendType != BACKEND_TYPE_VLM) {
                 command += "--no_img2img"
             }
             if (backendType == "sd15npu" && (width != 512 || height != 512)) {
@@ -594,7 +608,9 @@ class BackendService : Service() {
             }
             // The upscaler-mode process takes no safety-checker flag (same as
             // the standalone upscale screen's own invocation).
-            if (BuildConfig.FLAVOR == "filter" && backendType != BACKEND_TYPE_UPSCALER) {
+            if (BuildConfig.FLAVOR == "filter" && backendType != BACKEND_TYPE_UPSCALER &&
+                backendType != BACKEND_TYPE_VLM
+            ) {
                 command += listOf(
                     "--safety_checker",
                     File(filesDir, "safety_checker.mnn").absolutePath,

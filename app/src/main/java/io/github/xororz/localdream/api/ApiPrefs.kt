@@ -65,12 +65,12 @@ class ApiPrefs(context: Context) {
      * Per-model tags shown by GET /v1/models, e.g. ["image"] or ["vision"].
      * Stored as one JSON object so the whole table is written atomically.
      */
-    fun tagsOf(modelId: String): List<String> {
-        val raw = prefs.getString(KEY_MODEL_TAGS, null) ?: return listOf(DEFAULT_TAG)
+    fun tagsOf(modelId: String, defaultTag: String = DEFAULT_TAG): List<String> {
+        val raw = prefs.getString(KEY_MODEL_TAGS, null) ?: return listOf(defaultTag)
         return runCatching {
-            val entry = org.json.JSONObject(raw).optJSONArray(modelId) ?: return listOf(DEFAULT_TAG)
+            val entry = org.json.JSONObject(raw).optJSONArray(modelId) ?: return listOf(defaultTag)
             (0 until entry.length()).map { entry.optString(it) }.filter { it.isNotBlank() }
-        }.getOrDefault(listOf(DEFAULT_TAG))
+        }.getOrDefault(listOf(defaultTag))
     }
 
     fun setTags(modelId: String, tags: List<String>) {

@@ -72,6 +72,33 @@ jobs:
             } >> "$GITHUB_ENV"
           fi
 
+      - name: Fetch submodules needed for VLM engine
+        run: |
+          SUBS="app/src/main/cpp/3rdparty/MNN app/src/main/cpp/3rdparty/cpp-httplib app/src/main/cpp/3rdparty/json app/src/main/cpp/3rdparty/stb"
+          git submodule update --init --depth 1 $SUBS || git submodule update --init $SUBS
+          ls -la app/src/main/cpp/3rdparty/MNN/CMakeLists.txt \
+            app/src/main/cpp/3rdparty/cpp-httplib/httplib.h \
+            app/src/main/cpp/3rdparty/json/include/nlohmann/json.hpp \
+            app/src/main/cpp/3rdparty/stb/stb_image.h
+
+      - name: Cache VLM native build objects
+        uses: actions/cache@v4
+        with:
+          path: app/src/main/cpp-vlm/build
+          key: vlm-native-${{ github.sha }}
+          restore-keys: vlm-native-
+
+      - name: Build native VLM engine (libvlm_core.so, no QNN)
+        run: |
+          yes | sdkmanager --licenses >/dev/null || true
+          sdkmanager "cmake;3.22.1" "ndk;27.2.12479018"
+          ls -la "$ANDROID_HOME/cmake/3.22.1/bin/cmake"
+          NDK_DIR="$ANDROID_HOME/ndk/27.2.12479018"
+          JOBS=$(nproc) CMAKE_BIN="$ANDROID_HOME/cmake/3.22.1/bin/cmake" \
+            bash app/src/main/cpp-vlm/build-android.sh "$NDK_DIR" android-28
+          ls -lh app/src/main/jniLibs/arm64-v8a/libvlm_core.so
+          file app/src/main/jniLibs/arm64-v8a/libvlm_core.so || true
+
       - name: Compile Kotlin (fast failure signal)
         run: ./gradlew :app:compileBasicDebugKotlin --stacktrace --no-daemon
           -PRELEASE_STORE_FILE=$PWD/keystore.jks
@@ -79,7 +106,14 @@ jobs:
           -PRELEASE_KEY_ALIAS=$KEY_ALIAS
           -PRELEASE_KEY_PASSWORD=$KEY_PASS
 
-      - name: Assemble debug APK (no native engine)
+      - name: Run JVM unit tests
+        run: ./gradlew :app:testBasicDebugUnitTest --stacktrace --no-daemon
+          -PRELEASE_STORE_FILE=$PWD/keystore.jks
+          -PRELEASE_STORE_PASSWORD=$STORE_PASS
+          -PRELEASE_KEY_ALIAS=$KEY_ALIAS
+          -PRELEASE_KEY_PASSWORD=$KEY_PASS
+
+      - name: Assemble debug APK (VLM engine included, no QNN image engine)
         run: |
           mkdir -p out-apks
           ./gradlew :app:assembleBasicDebug --stacktrace --no-daemon \
@@ -112,12 +146,14 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: localdream-api-latest
-          name: LocalDream API CI 最新构建（预发布）
+          name: LocalDream API CI 最新构建（P2 识图版预发布）
           body: |
-            由 GitHub Actions 自动构建并发布（不走本地打包）。
-            - `localdream-api-apitest.apk`：独立包名 `io.github.xororz.localdream.apitest`，可与手机原版 LocalDream 并存覆盖升级（CI 固定测试签名）。
+            由 GitHub Actions 云端构建并发布（不经过本地打包）。
+            - `localdream-api-apitest.apk`：独立包名 `io.github.xororz.localdream.apitest`，可与手机原版 LocalDream 并存并直接覆盖之前装过的 `.apitest` 包（CI 固定测试签名）。
             - `localdream-api.apk`：包名与原版一致（CI 测试签名，非官方签名，不能覆盖官方正式签名包）。
-            本构建不含高通 QNN native 引擎（出图返回 503 属预期）。
+
+            **内置引擎**：包含 MNN VLM 识图引擎 `libvlm_core.so`（支持 `/v1/chat/completions` base64 识图），支持模型页「识图」分页下载 Qwen2.5-VL-3B 或放入自定义 MNN 权重目录。
+            **不含**：高通 QNN `libstable_diffusion_core.so`（本包生图返回 503 属预期；需自托管 QNN SDK 2.51 编译生图引擎）。
           prerelease: true
           make_latest: 'false'
           files: |

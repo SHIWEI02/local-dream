@@ -556,4 +556,7 @@
     <string name="model_storage_name_clash">The Download folder does not tell upper and lower case apart, so these would overwrite another model or embedding: %1$s. Rename or delete them first.</string>
     <string name="model_storage_conflict">%1$s already contains %2$s. Delete one of the copies, then try again.</string>
     <string name="model_storage_moving_blocked">Models are being moved. Try again once the move has finished.</string>
+    <string name="vlm_models">Vision</string>
+    <string name="vlm_qwen25_description">On-device vision chat (Qwen2.5-VL-3B int4, MNN CPU engine)</string>
+    <string name="vlm_models_hint">Download the built-in Qwen2.5-VL 3B package (~3.1 GB) to use local image understanding. To use your own abliterated MNN weights, place a converted MNN model folder under Download/LocalDream/models/&lt;name&gt;/ (with config.json, llm_config.json, llm.mnn, visual.mnn and tokenizer.txt/.mtok); it will be recognized automatically. Select a downloaded model to chat, or call /v1/chat/completions over the API.</string>
 </resources>

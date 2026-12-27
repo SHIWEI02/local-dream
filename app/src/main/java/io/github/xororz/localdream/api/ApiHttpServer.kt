@@ -1,16 +1,22 @@
 package io.github.xororz.localdream.api
 
 import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.util.Log
 import io.github.xororz.localdream.data.GenerationMode
 import io.github.xororz.localdream.data.HistoryManager
 import io.github.xororz.localdream.data.Model
 import io.github.xororz.localdream.data.ModelRepository
+import io.github.xororz.localdream.data.db.AppDatabase
+import io.github.xororz.localdream.data.db.ChatHistoryEntity
 import io.github.xororz.localdream.ui.screens.GenerationParameters
 import io.github.xororz.localdream.utils.LocalNetworkPermission
 import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
+import java.io.ByteArrayOutputStream
 import java.io.IOException
+import java.util.Base64
 import java.io.InputStream
 import java.io.OutputStream
 import java.net.InetAddress
@@ -161,10 +167,20 @@ class ApiHttpServer(
             }
         }
 
-        val bodyLength = headers["content-length"]?.toIntOrNull() ?: 0
+        val bodyLength = headers["content-length"]?.toLongOrNull() ?: 0L
+        if (bodyLength > MAX_BODY_BYTES) {
+            return respondError(
+                output,
+                413,
+                "request body too large (limit $MAX_BODY_BYTES bytes)",
+                code = "request_too_large",
+            )
+        }
         val body = if (bodyLength > 0) {
-            val buffer = ByteArray(bodyLength)
-            readFully(input, buffer)
+            val buffer = ByteArray(bodyLength.toInt())
+            if (!readFully(input, buffer)) {
+                return respondError(output, 400, "incomplete request body")
+            }
             String(buffer, Charsets.UTF_8)
         } else {
             ""
@@ -198,14 +214,8 @@ class ApiHttpServer(
             method == "GET" && path == "/v1/models" -> respondJson(output, 200, listModels())
             method == "POST" && path == "/v1/images/generations" ->
                 handleGeneration(output, body)
-            method == "POST" && path == "/v1/chat/completions" -> respondError(
-                output,
-                501,
-                "vision backend not built into this APK yet; the API server can only " +
-                    "generate images in this build",
-                type = "server_error",
-                code = "vision_not_available",
-            )
+            method == "POST" && path == "/v1/chat/completions" ->
+                handleChatCompletion(output, body)
             else -> respondError(output, 404, "unknown endpoint: $method $path")
         }
     }
@@ -218,18 +228,25 @@ class ApiHttpServer(
         return repository.models.filter { it.isDownloaded }
     }
 
+    private fun tagsFor(model: Model): List<String> =
+        prefs.tagsOf(model.id, if (model.isVlm) "vision" else ApiPrefs.DEFAULT_TAG)
+
+    private fun isVisionCapable(model: Model): Boolean =
+        model.isVlm || "vision" in tagsFor(model)
+
     private fun listModels(): JSONObject {
         val data = JSONArray()
         val created = System.currentTimeMillis() / 1000
         for (model in installedModels()) {
+            val tags = tagsFor(model)
             data.put(
                 JSONObject()
                     .put("id", model.id)
                     .put("object", "model")
                     .put("created", created)
                     .put("owned_by", "localdream")
-                    .put("tags", JSONArray(prefs.tagsOf(model.id)))
-                    .put("kind", if ("vision" in prefs.tagsOf(model.id)) "vision" else "image"),
+                    .put("tags", JSONArray(tags))
+                    .put("kind", if (isVisionCapable(model)) "vision" else "image"),
             )
         }
         return JSONObject().put("object", "list").put("data", data)
@@ -265,7 +282,7 @@ class ApiHttpServer(
         }
         // Vision-tagged entries cannot render, and an image model asked to
         // answer a chat request is a client bug worth reporting plainly.
-        if ("vision" in prefs.tagsOf(model.id)) {
+        if (model.isVlm || "vision" in prefs.tagsOf(model.id)) {
             return respondError(
                 output,
                 400,
@@ -411,6 +428,199 @@ class ApiHttpServer(
         }.onFailure { Log.w(TAG, "history write failed", it) }
     }
 
+    // ------------------------------------------------------------------ chat
+
+    private fun handleChatCompletion(output: OutputStream, body: String) {
+        val parsed = try {
+            ChatRequestParser.parse(body)
+        } catch (e: ChatRequestException) {
+            return respondError(
+                output,
+                e.status,
+                e.message ?: "invalid chat request",
+                type = e.errorType,
+                code = e.code,
+            )
+        }
+
+        val models = installedModels()
+        if (models.isEmpty()) {
+            return respondError(
+                output,
+                404,
+                "no model is downloaded on this device",
+                code = "model_not_found",
+            )
+        }
+        val model: Model = when {
+            parsed.requestedModel.isBlank() -> {
+                models.firstOrNull { it.id == prefs.defaultModelId && isVisionCapable(it) }
+                    ?: models.firstOrNull { isVisionCapable(it) }
+                    ?: return respondError(
+                        output,
+                        404,
+                        "no vision-capable model is downloaded on this device",
+                        code = "no_vision_model",
+                    )
+            }
+            else -> {
+                val found = models.firstOrNull { it.id == parsed.requestedModel }
+                    ?: return respondError(
+                        output,
+                        404,
+                        "model '${parsed.requestedModel}' is not downloaded; see GET /v1/models",
+                        code = "model_not_found",
+                    )
+                if (!isVisionCapable(found)) {
+                    return respondError(
+                        output,
+                        400,
+                        "model '${found.id}' is for image generation; use /v1/images/generations",
+                        code = "model_not_vision",
+                    )
+                }
+                found
+            }
+        }
+
+        // Decode and downscale images BEFORE loading the multi-GB VLM so bad
+        // image payloads fail fast with 400 instead of a slow backend start.
+        val imageEntries = JSONArray()
+        parsed.imagePayloads.forEachIndexed { index, rawBytes ->
+            val jpegB64 = reencodeImageJpegBase64(rawBytes)
+            if (jpegB64 == null) {
+                return respondError(
+                    output,
+                    400,
+                    "corrupt or unsupported image bytes in messages",
+                    code = "invalid_image_bytes",
+                )
+            }
+            imageEntries.put(JSONObject().put("id", "img$index").put("b64", jpegB64))
+        }
+
+        if (inferring) {
+            return respondArrayBusy(output)
+        }
+
+        synchronized(gate) {
+            val loadingError = runBlocking { backend.ensure(model, 0, 0) }
+            if (loadingError != null) {
+                return respondError(output, 503, loadingError, type = "server_error")
+            }
+            val messagesJson = JSONArray()
+            for (m in parsed.messages) {
+                messagesJson.put(
+                    JSONObject()
+                        .put("role", m.role)
+                        .put("content", m.contentWithPlaceholders),
+                )
+            }
+            val payload = JSONObject()
+                .put("messages", messagesJson)
+                .put("images", imageEntries)
+                .put("max_tokens", parsed.maxTokens)
+            parsed.temperature?.let { payload.put("temperature", it) }
+            parsed.topP?.let { payload.put("top_p", it) }
+
+            val started = System.currentTimeMillis()
+            val result = try {
+                inferring = true
+                chatBlocking(payload)
+            } catch (e: Exception) {
+                Log.e(TAG, "chat completion failed", e)
+                val status = if (e is java.net.ConnectException || e is java.net.SocketTimeoutException) 503 else 500
+                return respondError(
+                    output,
+                    status,
+                    e.message ?: "vision backend chat failed",
+                    type = "server_error",
+                )
+            } finally {
+                inferring = false
+            }
+            backend.touch()
+            val latencyMs = System.currentTimeMillis() - started
+            val content = result.optString("content", "")
+            val promptTokens = result.optInt("prompt_tokens", 0).coerceAtLeast(0)
+            val completionTokens = result.optInt("completion_tokens", 0).coerceAtLeast(0)
+            recordChatHistory(
+                model,
+                parsed.historyPromptText(),
+                content,
+                parsed.imagePayloads.size,
+                promptTokens,
+                completionTokens,
+                latencyMs,
+            )
+            Log.i(TAG, "chat completed ${model.id} in ${latencyMs}ms")
+            respondJson(
+                output,
+                200,
+                ChatResponseBuilder.build(model.id, content, promptTokens, completionTokens),
+            )
+        }
+    }
+
+    private fun chatBlocking(payload: JSONObject): JSONObject {
+        val request = Request.Builder()
+            .url("http://127.0.0.1:$BACKEND_PORT/chat")
+            .post(payload.toString().toRequestBody("application/json".toMediaTypeOrNull()))
+            .build()
+
+        client.newCall(request).execute().use { response ->
+            val bodyText = response.body?.string() ?: ""
+            if (!response.isSuccessful) {
+                throw IOException("vision backend refused the request: HTTP ${response.code} $bodyText")
+            }
+            return JSONObject(bodyText)
+        }
+    }
+
+    /** Decodes JPEG/PNG/WEBP bytes, scales long edge to <=1024, returns base64 JPEG. */
+    private fun reencodeImageJpegBase64(rawBytes: ByteArray): String? = runCatching {
+        val src = BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size) ?: return null
+        val longEdge = maxOf(src.width, src.height)
+        val scaled = if (longEdge > MAX_IMAGE_SIDE) {
+            val factor = MAX_IMAGE_SIDE.toFloat() / longEdge.toFloat()
+            val w = (src.width * factor).toInt().coerceAtLeast(28)
+            val h = (src.height * factor).toInt().coerceAtLeast(28)
+            Bitmap.createScaledBitmap(src, w, h, true)
+        } else {
+            src
+        }
+        val out = ByteArrayOutputStream()
+        scaled.compress(Bitmap.CompressFormat.JPEG, 88, out)
+        Base64.getEncoder().encodeToString(out.toByteArray())
+    }.getOrNull()
+
+    private fun recordChatHistory(
+        model: Model,
+        promptText: String,
+        outputText: String,
+        imageCount: Int,
+        promptTokens: Int,
+        completionTokens: Int,
+        latencyMs: Long,
+    ) {
+        runCatching {
+            runBlocking {
+                AppDatabase.get(context).chatHistoryDao().insert(
+                    ChatHistoryEntity(
+                        modelId = model.id,
+                        timestamp = System.currentTimeMillis(),
+                        prompt = promptText,
+                        outputText = outputText,
+                        imageCount = imageCount,
+                        promptTokens = promptTokens,
+                        completionTokens = completionTokens,
+                        latencyMs = latencyMs,
+                    ),
+                )
+            }
+        }.onFailure { Log.w(TAG, "chat history write failed", it) }
+    }
+
     // -------------------------------------------------------------- plumbing
 
     private fun authorized(headers: Map<String, String>): Boolean {
@@ -493,6 +703,7 @@ class ApiHttpServer(
         400 -> "Bad Request"
         401 -> "Unauthorized"
         404 -> "Not Found"
+        413 -> "Payload Too Large"
         429 -> "Too Many Requests"
         500 -> "Internal Server Error"
         501 -> "Not Implemented"
@@ -511,13 +722,14 @@ class ApiHttpServer(
         }
     }
 
-    private fun readFully(input: InputStream, buffer: ByteArray) {
+    private fun readFully(input: InputStream, buffer: ByteArray): Boolean {
         var offset = 0
         while (offset < buffer.size) {
             val read = input.read(buffer, offset, buffer.size - offset)
             if (read <= 0) break
             offset += read
         }
+        return offset == buffer.size
     }
 
     companion object {
@@ -528,5 +740,9 @@ class ApiHttpServer(
 
         private const val SOCKET_TIMEOUT_MS = 30_000
         private const val MAX_LINE_BYTES = 16 * 1024
+
+        // Allows up to 40MB of decoded base64 images plus JSON overhead.
+        private const val MAX_BODY_BYTES = 64L * 1024 * 1024
+        private const val MAX_IMAGE_SIDE = 1024
     }
 }

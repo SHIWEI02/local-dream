@@ -28,4 +28,8 @@ sealed class Screen(val route: String) {
     // device interconnection and the API service are two ways to reach this
     // phone from outside, so they sit at the same level of the menu.
     object ApiServer : Screen("api_server")
+
+    object VlmChat : Screen("vlm_chat/{modelId}") {
+        fun createRoute(modelId: String) = "vlm_chat/$modelId"
+    }
 }

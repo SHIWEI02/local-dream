@@ -135,6 +135,8 @@ data class Model(
     // their parts are pulled straight from the repositories that publish them
     // instead of being rehosted.
     val packageFiles: List<String> = emptyList(),
+    // Local vision-language model (Qwen2.5-VL MNN export) served by libvlm_core.so.
+    val isVlm: Boolean = false,
 ) {
     val isDit: Boolean get() = ditKind.isNotEmpty()
 
@@ -157,6 +159,7 @@ data class Model(
     // Backend --type value; each type implies the full model file layout.
     val backendType: String
         get() = when {
+            isVlm -> "vlm"
             isDit -> ditKind
             isAnima -> "anima"
             isSdxl -> if (runOnCpu) "sdxlmnn" else "sdxl"
@@ -184,7 +187,10 @@ data class Model(
                 )
                 // Written only after every file lands, so a partial download
                 // is never picked up as an installed model.
-                putExtra(ModelDownloadService.EXTRA_MARKER_FILE, markerFileName(ditKind))
+                putExtra(
+                    ModelDownloadService.EXTRA_MARKER_FILE,
+                    if (isVlm) VLM_MARKER_FILE else markerFileName(ditKind),
+                )
             } else {
                 putExtra(
                     ModelDownloadService.EXTRA_FILE_URL,
@@ -426,6 +432,43 @@ data class Model(
             return files != null && files.isNotEmpty()
         }
 
+        const val VLM_MARKER_FILE = "VLM"
+        const val QWEN25_VL_3B_PACKAGE_ID = "qwen25_vl_3b_instruct_mnn"
+
+        val QWEN25_VL_3B_PACKAGE_FILES = listOf(
+            "config.json|config.json",
+            "llm_config.json|llm_config.json",
+            "tokenizer.txt|tokenizer.txt",
+            "llm.mnn|llm.mnn",
+            "llm.mnn.weight|llm.mnn.weight",
+            "visual.mnn|visual.mnn",
+            "visual.mnn.weight|visual.mnn.weight",
+            "embeddings_bf16.bin|embeddings_bf16.bin",
+        )
+
+        /**
+         * VLM completeness check for both app-downloaded packages and manually
+         * dropped MNN export folders (e.g. abliterated weights converted to MNN).
+         * Does not rely solely on a marker file so a manual copy of a converted
+         * model directory is recognized immediately.
+         */
+        fun isVlmPackageDownloaded(context: Context, modelId: String): Boolean {
+            val dir = File(getModelsDir(context), modelId)
+            if (!dir.isDirectory) return false
+            fun hasFile(name: String) = File(dir, name).let { it.isFile && it.length() > 0L }
+            val hasTokenizer = hasFile("tokenizer.mtok") || hasFile("tokenizer.txt")
+            return hasFile("config.json") && hasFile("llm_config.json") &&
+                hasFile("llm.mnn") && hasFile("visual.mnn") && hasTokenizer
+        }
+
+        fun looksLikeVlmDir(dir: File): Boolean {
+            if (!dir.isDirectory) return false
+            if (File(dir, VLM_MARKER_FILE).isFile) return true
+            val hasTokenizer = File(dir, "tokenizer.mtok").isFile || File(dir, "tokenizer.txt").isFile
+            return hasTokenizer && File(dir, "llm_config.json").isFile &&
+                File(dir, "llm.mnn").isFile && File(dir, "config.json").isFile
+        }
+
         fun isDitPackageDownloaded(
             context: Context,
             modelId: String,
@@ -635,6 +678,9 @@ class ModelRepository private constructor(private val context: Context) {
                 val animaDitFile = File(dir, "ANIMA_DIT")
 
                 when {
+                    Model.looksLikeVlmDir(dir) ->
+                        customModels.add(createCustomModel(dir, isNpu = false, isVlm = true))
+
                     zImageFile.exists() && DitEngine.isSupportedDevice() ->
                         customModels.add(createCustomModel(dir, isNpu = true, ditKind = "zimage"))
 
@@ -674,6 +720,7 @@ class ModelRepository private constructor(private val context: Context) {
         isSdxl: Boolean = false,
         isAnima: Boolean = false,
         ditKind: String = "",
+        isVlm: Boolean = false,
     ): Model {
         val modelId = modelDir.name
         // Imported models have no code-level defaults: config.json (if
@@ -699,6 +746,26 @@ class ModelRepository private constructor(private val context: Context) {
             isSdxl = isSdxl,
             isAnima = isAnima,
             ditKind = ditKind,
+            isVlm = isVlm,
+        )
+    }
+
+    private fun createQwen25VlModel(): Model {
+        val id = QWEN25_VL_3B_PACKAGE_ID
+        return Model(
+            id = id,
+            name = "Qwen2.5-VL 3B 识图",
+            description = context.getString(R.string.vlm_qwen25_description),
+            baseUrl = baseUrl,
+            packageFiles = QWEN25_VL_3B_PACKAGE_FILES.map { entry ->
+                val remote = entry.substringBefore('|')
+                "taobao-mnn/Qwen2.5-VL-3B-Instruct-MNN/resolve/main/$remote|${entry.substringAfter('|')}"
+            },
+            generationSize = 512,
+            approximateSize = "约3.1GB",
+            isDownloaded = Model.isVlmPackageDownloaded(context, id),
+            runOnCpu = true,
+            isVlm = true,
         )
     }
 
@@ -735,6 +802,7 @@ class ModelRepository private constructor(private val context: Context) {
             add(createCuteYukiMixModelCPU())
             add(createChilloutMixModelCPU())
             add(createChilloutMixModel())
+            add(createQwen25VlModel())
         }
 
         return customModels + predefinedModels.map { applyConfigDefaults(it) }
@@ -1276,6 +1344,8 @@ class ModelRepository private constructor(private val context: Context) {
             "z_image_turbo", "flux2_klein_4b", "flux2_klein_9b", "qwen_image_2_1",
             "flux3_image_klein", "qwen_image_2_1_turbo", "krea_2_turbo",
             "anima_turbo_v1_2", "anima_turbo_v1_2_gptaq",
+            // VLM
+            QWEN25_VL_3B_PACKAGE_ID,
         )
 
         // Case-sensitive like app storage (ext4). Pass ignoreCase where the

@@ -32,6 +32,7 @@ import io.github.xororz.localdream.ui.screens.ModelListScreen
 import io.github.xororz.localdream.ui.screens.ModelRunScreen
 import io.github.xororz.localdream.ui.screens.RemoteScreen
 import io.github.xororz.localdream.ui.screens.UpscaleScreen
+import io.github.xororz.localdream.ui.screens.VlmChatScreen
 import io.github.xororz.localdream.ui.theme.LocalDreamTheme
 import io.github.xororz.localdream.ui.theme.LocalThemeController
 import io.github.xororz.localdream.ui.theme.rememberThemeController
@@ -209,6 +210,15 @@ private fun AppContent() {
         }
         composable(Screen.ApiServer.route) {
             ApiServerScreen(navController)
+        }
+        composable(
+            route = Screen.VlmChat.route,
+            arguments = listOf(navArgument("modelId") { type = NavType.StringType }),
+        ) { backStackEntry ->
+            VlmChatScreen(
+                navController = navController,
+                modelId = backStackEntry.arguments?.getString("modelId") ?: "",
+            )
         }
     }
 }

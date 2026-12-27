@@ -25,6 +25,10 @@ class LocalDreamApplication : Application() {
     override fun onCreate() {
         super.onCreate()
         startMigration()
+        appScope.launch {
+            migrationJob?.join()
+            io.github.xororz.localdream.data.ChatHistoryCleaner.cleanupOnStartup(this@LocalDreamApplication)
+        }
     }
 
     private fun startMigration() {
