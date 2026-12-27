@@ -55,13 +55,14 @@ struct Args {
     int port = 8081;
     bool listen_all = false;
     // Vision/LLM runtime tuning (applied via a temporary config file at startup).
-    // Defaults tuned for 8-core big/prime Android SoCs: 6 threads for vision ViT,
-    // FP16 ("low") precision with high-performance core affinity. Override via
-    // CLI for on-device A/B benchmarking ("keep" preserves model config value).
-    int vision_threads = 6;
+    // Defaults chosen from on-device 5-config A/B matrix on 8-core big/prime SoC:
+    // 8 threads FP16 ("low") high-performance for vision ViT (encode 4.95s -> 3.04s)
+    // and 8 threads for LLM decode (response 3.46s -> 3.17s). Override via CLI or
+    // files/vlm_perf.json ("keep" for strings / llm_threads<=0 keeps model config).
+    int vision_threads = 8;
     std::string vision_precision = "low";
     std::string vision_power = "high";
-    int llm_threads = 0; // 0 = keep model's thread_num
+    int llm_threads = 8; // >0 overrides model thread_num; 0 = keep model's thread_num
     std::string llm_precision; // empty/keep = keep model's precision
 };
 
