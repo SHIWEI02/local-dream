@@ -1,12 +1,15 @@
 name: build-api-apk
 
-# 目的：先验证「API 服务」这批 Kotlin 改动能否编译，并产出一个可安装的
-# 外壳包（不含 native 引擎，因此能进界面、能开 API 端口，但出图需要带
-# QNN SDK 的自托管 runner 才能补上 libstable_diffusion_core.so）。
+# 云端编译「本地 API 服务」并产出一个可安装的外壳包（不含 QNN native 引擎，
+# 因此能进界面、能开 API 端口；生图需要带 QNN SDK 的自托管 runner 才能补
+# libstable_diffusion_core.so）。识图引擎 libvlm_core.so 不依赖 QNN。
 on:
   workflow_dispatch:
   push:
     branches: [ api-server ]
+
+permissions:
+  contents: write
 
 jobs:
   build:
@@ -37,27 +40,62 @@ jobs:
             git apply --3way patches/localdream-api-p1.patch
           fi
 
-      # debug 变体也复用 release 签名配置，所以必须有 keystore，这里现造一个。
-      - name: Create throwaway keystore
+      # 优先使用固定 CI 测试签名（GitHub Secrets），保证后续构建可直接覆盖升级；
+      # 未配置 secret 的 fork 退回临时签名。
+      - name: Create test keystore
+        env:
+          KEYSTORE_B64: ${{ secrets.CI_TEST_KEYSTORE_B64 }}
+          STORE_PASS_SECRET: ${{ secrets.CI_TEST_STORE_PASSWORD }}
+          KEY_PASS_SECRET: ${{ secrets.CI_TEST_KEY_PASSWORD }}
+          ALIAS_SECRET: ${{ secrets.CI_TEST_KEY_ALIAS }}
         run: |
-          keytool -genkeypair -v -keystore keystore.jks -storetype JKS \
-            -keyalg RSA -keysize 2048 -validity 10000 \
-            -alias ci -storepass cifake123 -keypass cifake123 \
-            -dname "CN=CI, OU=CI, O=CI, L=CI, ST=CI, C=CN"
+          if [ -n "$KEYSTORE_B64" ]; then
+            echo "$KEYSTORE_B64" | base64 -d > keystore.p12
+            keytool -importkeystore -srckeystore keystore.p12 -srcstoretype PKCS12 \
+              -srcstorepass "$STORE_PASS_SECRET" -destkeystore keystore.jks -deststoretype JKS \
+              -deststorepass "$STORE_PASS_SECRET" -destkeypass "$KEY_PASS_SECRET" \
+              -alias "$ALIAS_SECRET" -noprompt
+            {
+              echo "STORE_PASS=$STORE_PASS_SECRET"
+              echo "KEY_PASS=$KEY_PASS_SECRET"
+              echo "KEY_ALIAS=$ALIAS_SECRET"
+            } >> "$GITHUB_ENV"
+          else
+            keytool -genkeypair -v -keystore keystore.jks -storetype JKS \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -alias ci -storepass cifake123 -keypass cifake123 \
+              -dname "CN=CI, OU=CI, O=CI, L=CI, ST=CI, C=CN"
+            {
+              echo "STORE_PASS=cifake123"
+              echo "KEY_PASS=cifake123"
+              echo "KEY_ALIAS=ci"
+            } >> "$GITHUB_ENV"
+          fi
 
       - name: Compile Kotlin (fast failure signal)
         run: ./gradlew :app:compileBasicDebugKotlin --stacktrace --no-daemon
           -PRELEASE_STORE_FILE=$PWD/keystore.jks
-          -PRELEASE_STORE_PASSWORD=cifake123
-          -PRELEASE_KEY_ALIAS=ci
-          -PRELEASE_KEY_PASSWORD=cifake123
+          -PRELEASE_STORE_PASSWORD=$STORE_PASS
+          -PRELEASE_KEY_ALIAS=$KEY_ALIAS
+          -PRELEASE_KEY_PASSWORD=$KEY_PASS
 
       - name: Assemble debug APK (no native engine)
-        run: ./gradlew :app:assembleBasicDebug --stacktrace --no-daemon
-          -PRELEASE_STORE_FILE=$PWD/keystore.jks
-          -PRELEASE_STORE_PASSWORD=cifake123
-          -PRELEASE_KEY_ALIAS=ci
-          -PRELEASE_KEY_PASSWORD=cifake123
+        run: |
+          mkdir -p out-apks
+          ./gradlew :app:assembleBasicDebug --stacktrace --no-daemon \
+            -PRELEASE_STORE_FILE=$PWD/keystore.jks \
+            -PRELEASE_STORE_PASSWORD="$STORE_PASS" \
+            -PRELEASE_KEY_ALIAS="$KEY_ALIAS" \
+            -PRELEASE_KEY_PASSWORD="$KEY_PASS"
+          cp app/build/outputs/apk/basic/debug/*.apk out-apks/localdream-api.apk
+
+          ./gradlew :app:assembleBasicDebug --stacktrace --no-daemon -PappIdSuffix=.apitest \
+            -PRELEASE_STORE_FILE=$PWD/keystore.jks \
+            -PRELEASE_STORE_PASSWORD="$STORE_PASS" \
+            -PRELEASE_KEY_ALIAS="$KEY_ALIAS" \
+            -PRELEASE_KEY_PASSWORD="$KEY_PASS"
+          cp app/build/outputs/apk/basic/debug/*.apk out-apks/localdream-api-apitest.apk
+          sha256sum out-apks/*.apk
 
       - name: Upload APK and build logs
         if: always()
@@ -65,6 +103,23 @@ jobs:
         with:
           name: localdream-api-debug
           path: |
-            app/build/outputs/apk/**/*.apk
+            out-apks/*.apk
             app/build/reports/**
           if-no-files-found: warn
+
+      - name: Publish APKs to rolling GitHub Release (cloud-only)
+        if: success()
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: localdream-api-latest
+          name: LocalDream API CI 最新构建（预发布）
+          body: |
+            由 GitHub Actions 自动构建并发布（不走本地打包）。
+            - `localdream-api-apitest.apk`：独立包名 `io.github.xororz.localdream.apitest`，可与手机原版 LocalDream 并存覆盖升级（CI 固定测试签名）。
+            - `localdream-api.apk`：包名与原版一致（CI 测试签名，非官方签名，不能覆盖官方正式签名包）。
+            本构建不含高通 QNN native 引擎（出图返回 503 属预期）。
+          prerelease: true
+          make_latest: 'false'
+          files: |
+            out-apks/localdream-api.apk
+            out-apks/localdream-api-apitest.apk

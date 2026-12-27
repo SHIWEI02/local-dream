@@ -32,6 +32,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -68,6 +69,12 @@ fun ApiServerScreen(navController: NavController) {
     var keyText by rememberSaveable { mutableStateOf(prefs.apiKey) }
     var idleText by rememberSaveable { mutableStateOf(prefs.idleSeconds.toString()) }
     var defaultModel by rememberSaveable { mutableStateOf(prefs.defaultModelId) }
+    // Bumped whenever a chip writes tags so every visible chip re-reads prefs
+    // and its click closure captures the fresh isVision value.
+    var tagVersion by remember { mutableIntStateOf(0) }
+
+    val lanGranted = rememberLocalNetworkGranted()
+    val requestLanPermission = rememberLocalNetworkRequest {}
 
     val repository = remember { ModelRepository.getInstance(context) }
     LaunchedEffect(Unit) { repository.ensureLoaded() }
@@ -148,6 +155,33 @@ fun ApiServerScreen(navController: NavController) {
                 )
             }
 
+            if (keyText.isNotBlank() && !lanGranted) {
+                item {
+                    Card(
+                        colors = CardDefaults.cardColors(
+                            containerColor = MaterialTheme.colorScheme.errorContainer,
+                        ),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Text(
+                                "未授予「本地网络」权限：系统当前只允许监听 127.0.0.1，局域网设备无法访问。",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onErrorContainer,
+                            )
+                            androidx.compose.material3.Button(
+                                onClick = { requestLanPermission() },
+                            ) { Text("授予本地网络权限") }
+                            Text(
+                                "授权后请点下方「保存并重启服务」切换为局域网监听。",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onErrorContainer,
+                            )
+                        }
+                    }
+                }
+            }
+
             item {
                 OutlinedTextField(
                     value = idleText,
@@ -187,7 +221,7 @@ fun ApiServerScreen(navController: NavController) {
             }
 
             items(installed, key = { it.id }) { model ->
-                val tags = prefs.tagsOf(model.id)
+                val tags = remember(model.id, tagVersion) { prefs.tagsOf(model.id) }
                 val isVision = "vision" in tags
                 Card(
                     colors = CardDefaults.cardColors(
@@ -211,6 +245,7 @@ fun ApiServerScreen(navController: NavController) {
                                         model.id,
                                         if (isVision) listOf("image") else listOf("vision"),
                                     )
+                                    tagVersion++
                                 },
                                 label = { Text(if (isVision) "vision" else "image") },
                             )

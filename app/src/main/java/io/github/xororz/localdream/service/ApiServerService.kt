@@ -55,6 +55,8 @@ class ApiServerService : Service() {
         startForeground(NOTIFICATION_ID, buildNotification("Starting…"))
         when (intent?.action) {
             ACTION_STOP -> {
+                prefs.enabled = false
+                _lastError.value = null
                 shutdown()
                 stopSelfResult(startId)
                 return START_NOT_STICKY
@@ -64,19 +66,24 @@ class ApiServerService : Service() {
                 // Same command path as a fresh start, but the old socket must go
                 // first so a changed port is actually rebound.
                 shutdown()
+                _lastError.value = null
                 val error = ensureServer()
                 if (error != null) {
                     _lastError.value = error
+                    prefs.enabled = false
                     stopSelfResult(startId)
                     return START_NOT_STICKY
                 }
+                prefs.enabled = true
                 _isRunning.value = true
             }
 
             else -> {
+                _lastError.value = null
                 val error = ensureServer()
                 if (error != null) {
                     _lastError.value = error
+                    prefs.enabled = false
                     shutdown()
                     stopSelfResult(startId)
                     return START_NOT_STICKY
@@ -200,6 +207,7 @@ class ApiServerService : Service() {
         }
 
         fun stop(context: Context) {
+            _lastError.value = null
             context.startService(
                 Intent(context, ApiServerService::class.java).setAction(ACTION_STOP),
             )
@@ -207,6 +215,7 @@ class ApiServerService : Service() {
 
         /** Rebinds the gateway so a changed port or key takes effect at once. */
         fun restart(context: Context) {
+            _lastError.value = null
             context.startForegroundService(
                 Intent(context, ApiServerService::class.java).setAction(ACTION_RESTART),
             )

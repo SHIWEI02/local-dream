@@ -76,6 +76,8 @@ android {
         }
         debug {
             signingConfig = signingConfigs.getByName("release")
+            // Optional side-by-side suffix for testing against an installed release app.
+            project.providers.gradleProperty("appIdSuffix").orNull?.let { applicationIdSuffix = it }
         }
     }
     compileOptions {
