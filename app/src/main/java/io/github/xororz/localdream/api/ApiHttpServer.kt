@@ -228,11 +228,20 @@ class ApiHttpServer(
         return repository.models.filter { it.isDownloaded }
     }
 
-    private fun tagsFor(model: Model): List<String> =
-        prefs.tagsOf(model.id, if (model.isVlm) "vision" else ApiPrefs.DEFAULT_TAG)
+    /**
+     * Capability tags reported by GET /v1/models. Tags are derived from the model's
+     * actual engine type, never from stale user toggles: VLM models are "vision",
+     * diffusion image models are "image" (legacy user-added "vision" tags on image
+     * models are ignored and cleaned out here).
+     */
+    private fun tagsFor(model: Model): List<String> {
+        if (model.isVlm) return listOf("vision")
+        val custom = prefs.tagsOf(model.id, ApiPrefs.DEFAULT_TAG).filter { it != "vision" }
+        return custom.ifEmpty { listOf(ApiPrefs.DEFAULT_TAG) }
+    }
 
-    private fun isVisionCapable(model: Model): Boolean =
-        model.isVlm || "vision" in tagsFor(model)
+    /** Only local VLM models run on libvlm_core.so; tags never grant vision capability. */
+    private fun isVisionCapable(model: Model): Boolean = model.isVlm
 
     private fun listModels(): JSONObject {
         val data = JSONArray()
@@ -270,7 +279,8 @@ class ApiHttpServer(
             return respondError(output, 404, "no model is downloaded on this device")
         }
         val model: Model = when {
-            requestedModel.isBlank() -> models.firstOrNull { it.id == prefs.defaultModelId }
+            requestedModel.isBlank() -> models.firstOrNull { !it.isVlm && it.id == prefs.defaultModelId }
+                ?: models.firstOrNull { !it.isVlm }
                 ?: models.first()
             else -> models.firstOrNull { it.id == requestedModel }
                 ?: return respondError(
@@ -280,13 +290,13 @@ class ApiHttpServer(
                     code = "model_not_found",
                 )
         }
-        // Vision-tagged entries cannot render, and an image model asked to
-        // answer a chat request is a client bug worth reporting plainly.
-        if (model.isVlm || "vision" in prefs.tagsOf(model.id)) {
+        // VLM models cannot render diffusion images; reject cleanly with 400.
+        if (model.isVlm) {
             return respondError(
                 output,
                 400,
-                "model '${model.id}' is tagged for vision; use /v1/chat/completions",
+                "model '${model.id}' is a vision model; use /v1/chat/completions",
+                code = "model_not_image",
             )
         }
 
@@ -577,22 +587,57 @@ class ApiHttpServer(
         }
     }
 
-    /** Decodes JPEG/PNG/WEBP bytes, scales long edge to <=1024, returns base64 JPEG. */
+    /**
+     * Prepares image bytes for native stb_image decoding, returning base64 or null.
+     *
+     * - Small JPEG/PNG (long edge <= MAX_IMAGE_SIDE, <=8MB): verified decodable, then
+     *   passed straight through without JPEG re-compression (saves CPU and avoids
+     *   lossy JPEG artifacts on text/screenshots; stb_image decodes PNG natively).
+     * - Oversized or other-format images: decoded with power-of-2 inSampleSize so
+     *   high-MP photos never allocate a huge full-res ARGB bitmap, then scaled down
+     *   to long edge <= MAX_IMAGE_SIDE and encoded once as JPEG 90.
+     */
     private fun reencodeImageJpegBase64(rawBytes: ByteArray): String? = runCatching {
-        val src = BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size) ?: return null
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size, bounds)
+        val srcLongEdge = maxOf(bounds.outWidth, bounds.outHeight)
+        if (srcLongEdge <= 0) return null
+
+        if (srcLongEdge <= MAX_IMAGE_SIDE && rawBytes.size <= MAX_PASSTHROUGH_BYTES && isJpegOrPng(rawBytes)) {
+            val check = BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size) ?: return null
+            check.recycle()
+            return Base64.getEncoder().encodeToString(rawBytes)
+        }
+
+        val opts = BitmapFactory.Options()
+        var sample = 1
+        while (srcLongEdge / (sample * 2) >= MAX_IMAGE_SIDE) sample *= 2
+        opts.inSampleSize = sample
+        val src = BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size, opts) ?: return null
         val longEdge = maxOf(src.width, src.height)
         val scaled = if (longEdge > MAX_IMAGE_SIDE) {
             val factor = MAX_IMAGE_SIDE.toFloat() / longEdge.toFloat()
             val w = (src.width * factor).toInt().coerceAtLeast(28)
             val h = (src.height * factor).toInt().coerceAtLeast(28)
-            Bitmap.createScaledBitmap(src, w, h, true)
+            Bitmap.createScaledBitmap(src, w, h, true).also {
+                if (it !== src) src.recycle()
+            }
         } else {
             src
         }
         val out = ByteArrayOutputStream()
-        scaled.compress(Bitmap.CompressFormat.JPEG, 88, out)
+        scaled.compress(Bitmap.CompressFormat.JPEG, 90, out)
+        scaled.recycle()
         Base64.getEncoder().encodeToString(out.toByteArray())
     }.getOrNull()
+
+    private fun isJpegOrPng(bytes: ByteArray): Boolean {
+        if (bytes.size < 8) return false
+        val isJpeg = bytes[0] == 0xFF.toByte() && bytes[1] == 0xD8.toByte()
+        val isPng = bytes[0] == 0x89.toByte() && bytes[1] == 'P'.code.toByte() &&
+            bytes[2] == 'N'.code.toByte() && bytes[3] == 'G'.code.toByte()
+        return isJpeg || isPng
+    }
 
     private fun recordChatHistory(
         model: Model,
@@ -744,5 +789,6 @@ class ApiHttpServer(
         // Allows up to 40MB of decoded base64 images plus JSON overhead.
         private const val MAX_BODY_BYTES = 64L * 1024 * 1024
         private const val MAX_IMAGE_SIDE = 1024
+        private const val MAX_PASSTHROUGH_BYTES = 8 * 1024 * 1024
     }
 }

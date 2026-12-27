@@ -16,8 +16,10 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cstdio>
 #include <cstdint>
 #include <cstring>
+#include <fstream>
 #include <iostream>
 #include <map>
 #include <memory>
@@ -52,6 +54,15 @@ struct Args {
     std::string model_dir;
     int port = 8081;
     bool listen_all = false;
+    // Vision/LLM runtime tuning (applied via a temporary config file at startup).
+    // Defaults tuned for 8-core big/prime Android SoCs: 6 threads for vision ViT,
+    // FP16 ("low") precision with high-performance core affinity. Override via
+    // CLI for on-device A/B benchmarking ("keep" preserves model config value).
+    int vision_threads = 6;
+    std::string vision_precision = "low";
+    std::string vision_power = "high";
+    int llm_threads = 0; // 0 = keep model's thread_num
+    std::string llm_precision; // empty/keep = keep model's precision
 };
 
 std::string trim(const std::string &s) {
@@ -76,6 +87,16 @@ bool parseArgs(int argc, char **argv, Args &out) {
             out.port = std::atoi(argv[++i]);
         } else if (a == "--listen_all") {
             out.listen_all = true;
+        } else if (a == "--vision_threads" && i + 1 < argc) {
+            out.vision_threads = std::atoi(argv[++i]);
+        } else if (a == "--vision_precision" && i + 1 < argc) {
+            out.vision_precision = argv[++i];
+        } else if (a == "--vision_power" && i + 1 < argc) {
+            out.vision_power = argv[++i];
+        } else if (a == "--llm_threads" && i + 1 < argc) {
+            out.llm_threads = std::atoi(argv[++i]);
+        } else if (a == "--llm_precision" && i + 1 < argc) {
+            out.llm_precision = argv[++i];
         } else if (a == "--type" && i + 1 < argc) {
             std::string t = argv[++i]; // tolerate "--type vlm" from callers
             (void)t;
@@ -221,6 +242,11 @@ void registerChatEndpoint(httplib::Server &svr, Llm *llm) {
 
     svr.Post("/chat", [llmMutex, llm, baseConfig, defaultSystem](const httplib::Request &req, httplib::Response &res) {
         std::lock_guard<std::mutex> lock(*llmMutex);
+        using Clock = std::chrono::steady_clock;
+        auto msSince = [](Clock::time_point a, Clock::time_point b) {
+            return std::chrono::duration_cast<std::chrono::milliseconds>(b - a).count();
+        };
+        auto t0 = Clock::now();
 
         json body;
         try {
@@ -229,6 +255,7 @@ void registerChatEndpoint(httplib::Server &svr, Llm *llm) {
             respondJson(res, 400, json{{"error", std::string("invalid JSON: ") + e.what()}});
             return;
         }
+        auto t1 = Clock::now();
 
         if (!body.contains("messages") || !body["messages"].is_array() || body["messages"].empty()) {
             respondJson(res, 400, json{{"error", "'messages' must be a non-empty array"}});
@@ -269,6 +296,7 @@ void registerChatEndpoint(httplib::Server &svr, Llm *llm) {
             respondJson(res, 400, json{{"error", std::string("malformed messages: ") + e.what()}});
             return;
         }
+        auto t2 = Clock::now();
 
         int maxTokens = 512;
         if (body.contains("max_tokens") && body["max_tokens"].is_number_integer()) {
@@ -288,9 +316,11 @@ void registerChatEndpoint(httplib::Server &svr, Llm *llm) {
             samplerOverride["top_p"] = std::max(0.01, std::min(1.0, body["top_p"].get<double>()));
         }
         llm->set_config(samplerOverride.dump());
+        auto t3 = Clock::now();
 
-        // Encode while holding mutex: fills Omni's vision embeddings & mRoPE positions.
+        // Encode while holding mutex: runs ViT vision encoder & fills mRoPE positions.
         std::vector<int> inputIds = llm->tokenizer_encode(mp);
+        auto t4 = Clock::now();
         if (inputIds.empty()) {
             llm->reset();
             respondJson(res, 500, json{{"error", "MNN tokenizer_encode returned 0 tokens"}});
@@ -298,10 +328,9 @@ void registerChatEndpoint(httplib::Server &svr, Llm *llm) {
         }
 
         std::ostringstream oss;
-        auto started = std::chrono::steady_clock::now();
         llm->response(inputIds, &oss, "", maxTokens);
-        auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
-                             std::chrono::steady_clock::now() - started).count();
+        auto t5 = Clock::now();
+        auto elapsedMs = msSince(t4, t5);
 
         const auto *ctx = llm->getContext();
         std::string text = stripTrailingStops(oss.str());
@@ -313,7 +342,13 @@ void registerChatEndpoint(httplib::Server &svr, Llm *llm) {
         std::cout << "VLM chat done: prompt_tokens=" << promptTokens
                   << " completion_tokens=" << completionTokens
                   << " elapsed_ms=" << elapsedMs
-                  << " status=" << static_cast<int>(status) << std::endl;
+                  << " status=" << static_cast<int>(status)
+                  << " | breakdown json_ms=" << msSince(t0, t1)
+                  << " img_decode_ms=" << msSince(t1, t2)
+                  << " cfg_ms=" << msSince(t2, t3)
+                  << " encode_ms=" << msSince(t3, t4)
+                  << " response_ms=" << msSince(t4, t5)
+                  << " total_ms=" << msSince(t0, t5) << std::endl;
 
         if (status == LlmStatus::INTERNAL_ERROR || status == LlmStatus::NOT_LOADED) {
             respondJson(res, 500, json{{"error", "MNN generation failed with internal error"}});
@@ -340,9 +375,50 @@ int main(int argc, char **argv) {
         return 2;
     }
 
-    std::string configPath = args.model_dir + "/config.json";
+    std::string origConfigPath = args.model_dir + "/config.json";
+    std::string tempConfigPath = args.model_dir + "/.vlm_tuned_config.json";
+    std::string configPath = origConfigPath;
+    try {
+        std::ifstream in(origConfigPath);
+        if (in.is_open()) {
+            std::ostringstream oss;
+            oss << in.rdbuf();
+            json tuned = json::parse(oss.str());
+            json mllm = (tuned.contains("mllm") && tuned["mllm"].is_object()) ? tuned["mllm"] : json::object();
+            if (args.vision_threads > 0) mllm["thread_num"] = args.vision_threads;
+            if (!args.vision_precision.empty() && args.vision_precision != "keep") mllm["precision"] = args.vision_precision;
+            if (!args.vision_power.empty() && args.vision_power != "keep") mllm["power"] = args.vision_power;
+            mllm["backend_type"] = "cpu"; // vision stays on CPU backend
+            tuned["mllm"] = mllm;
+            if (args.llm_threads > 0) tuned["thread_num"] = args.llm_threads;
+            if (!args.llm_precision.empty() && args.llm_precision != "keep") tuned["precision"] = args.llm_precision;
+
+            // Written next to original config so relative model paths and
+            // llm_config.json merge resolve identically; never touches original.
+            std::ofstream out(tempConfigPath, std::ios::trunc);
+            if (out.is_open()) {
+                out << tuned.dump();
+                out.close();
+                configPath = tempConfigPath;
+                std::cout << "VLM tuned config applied: llm_threads="
+                          << (args.llm_threads > 0 ? args.llm_threads : tuned.value("thread_num", 4))
+                          << " vision_threads=" << mllm.value("thread_num", 4)
+                          << " vision_precision=" << mllm.value("precision", std::string("normal"))
+                          << " vision_power=" << mllm.value("power", std::string("normal")) << std::endl;
+            }
+        }
+    } catch (const std::exception &e) {
+        std::cerr << "Tuned config build failed, falling back to original config.json: " << e.what() << std::endl;
+        configPath = origConfigPath;
+    }
+
     std::cout << "VLM loading config: " << configPath << std::endl;
+    // LlmConfig parses configPath synchronously inside createLLM, so the temp file
+    // can be removed immediately afterwards.
     std::unique_ptr<Llm, decltype(&Llm::destroy)> llm(Llm::createLLM(configPath), &Llm::destroy);
+    if (configPath != origConfigPath) {
+        std::remove(configPath.c_str());
+    }
     if (!llm) {
         std::cerr << "Llm::createLLM returned null" << std::endl;
         return 3;

@@ -16,6 +16,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material3.AssistChip
+import androidx.compose.material3.AssistChipDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -32,7 +33,6 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -71,7 +71,6 @@ fun ApiServerScreen(navController: NavController) {
     var defaultModel by rememberSaveable { mutableStateOf(prefs.defaultModelId) }
     // Bumped whenever a chip writes tags so every visible chip re-reads prefs
     // and its click closure captures the fresh isVision value.
-    var tagVersion by remember { mutableIntStateOf(0) }
 
     val lanGranted = rememberLocalNetworkGranted()
     val requestLanPermission = rememberLocalNetworkRequest {}
@@ -214,17 +213,13 @@ fun ApiServerScreen(navController: NavController) {
                     modifier = Modifier.padding(top = 8.dp),
                 )
                 Text(
-                    "标签只影响 /v1/models 的返回，用来告诉客户端这个模型能做什么。生图模型返回 kind=image，标记为识图的返回 kind=vision。",
+                    "能力标签由模型类型自动决定：识图模型固定 vision（kind=vision），生图模型固定 image（kind=image），与手动标签无关，避免生图模型被误当作识图模型。",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
 
             items(installed, key = { it.id }) { model ->
-                val tags = remember(model.id, tagVersion) {
-                    prefs.tagsOf(model.id, if (model.isVlm) "vision" else ApiPrefs.DEFAULT_TAG)
-                }
-                val isVision = "vision" in tags
                 Card(
                     colors = CardDefaults.cardColors(
                         containerColor = MaterialTheme.colorScheme.surfaceVariant,
@@ -242,18 +237,14 @@ fun ApiServerScreen(navController: NavController) {
                                 )
                             }
                             AssistChip(
-                                onClick = {
-                                    if (!model.isVlm) {
-                                        prefs.setTags(
-                                            model.id,
-                                            if (isVision) listOf("image") else listOf("vision"),
-                                        )
-                                        tagVersion++
-                                    }
-                                },
+                                onClick = { },
+                                enabled = false,
                                 label = {
-                                    Text(if (model.isVlm || isVision) "vision" else "image")
+                                    Text(if (model.isVlm) "vision" else "image")
                                 },
+                                colors = AssistChipDefaults.assistChipColors(
+                                    disabledLabelColor = MaterialTheme.colorScheme.primary,
+                                ),
                             )
                         }
                         Spacer(Modifier.height(4.dp))
