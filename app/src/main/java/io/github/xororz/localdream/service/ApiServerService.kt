@@ -11,6 +11,7 @@ import android.os.IBinder
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import io.github.xororz.localdream.R
+import io.github.xororz.localdream.api.ApiBackend
 import io.github.xororz.localdream.api.ApiHttpServer
 import io.github.xororz.localdream.api.ApiPrefs
 import kotlinx.coroutines.CoroutineScope
