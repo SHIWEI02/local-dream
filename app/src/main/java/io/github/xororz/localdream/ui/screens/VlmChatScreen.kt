@@ -44,6 +44,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.navigation.NavController
 import io.github.xororz.localdream.api.ApiPrefs
@@ -206,7 +207,7 @@ fun VlmChatScreen(navController: NavController, modelId: String) {
     Scaffold(
         topBar = {
             TopAppBar(
-                title = { Text("识图对话 · $modelId", maxLines = 1) },
+                title = { Text("识图对话 · $modelId", maxLines = 1, overflow = TextOverflow.Ellipsis) },
                 navigationIcon = {
                     IconButton(onClick = { navController.popBackStackIfResumed() }) {
                         Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = null)
