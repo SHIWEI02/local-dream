@@ -550,6 +550,33 @@ class BackendService : Service() {
                     "8081",
                 )
             }
+            // Optional VLM runtime overrides from <filesDir>/vlm_perf.json.
+            // Lets users/benchmarks override vision/LLM thread count, precision
+            // and core affinity without touching the model's original config.json.
+            // Missing keys (or a missing file) fall back to libvlm_core defaults.
+            if (backendType == BACKEND_TYPE_VLM) {
+                val perfFile = File(filesDir, "vlm_perf.json")
+                if (perfFile.isFile) {
+                    runCatching {
+                        val json = org.json.JSONObject(perfFile.readText())
+                        if (json.has("vision_threads")) {
+                            command += listOf("--vision_threads", json.getInt("vision_threads").toString())
+                        }
+                        if (json.has("llm_threads")) {
+                            command += listOf("--llm_threads", json.getInt("llm_threads").toString())
+                        }
+                        if (json.has("vision_precision")) {
+                            command += listOf("--vision_precision", json.getString("vision_precision"))
+                        }
+                        if (json.has("vision_power")) {
+                            command += listOf("--vision_power", json.getString("vision_power"))
+                        }
+                        if (json.has("llm_precision")) {
+                            command += listOf("--llm_precision", json.getString("llm_precision"))
+                        }
+                    }.onFailure { Log.w(TAG, "Invalid vlm_perf.json, using VLM engine defaults", it) }
+                }
+            }
             // DiT types load libdit_engine.so and its FastRPC skel from the
             // native library directory they ship in, not the QNN runtime dir.
             val ditEngineDir = if (isDitBackend(backendType)) DitEngine.dir(this) else null
