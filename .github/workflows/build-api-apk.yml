@@ -111,9 +111,14 @@ jobs:
             "lib/arm64-v8a/libdit_engine.so" \
             -d app/src/main/jniLibs/arm64-v8a/
           mkdir -p app/src/main/assets
-          unzip -o official_base.apk "assets/qnnlibs/*" "assets/ditlibs/*" -d app/src/main/assets/
+          rm -rf /tmp/official_assets
+          unzip -o official_base.apk "assets/qnnlibs/*" "assets/ditlibs/*" -d /tmp/official_assets/
+          cp -r /tmp/official_assets/assets/qnnlibs app/src/main/assets/qnnlibs
+          cp -r /tmp/official_assets/assets/ditlibs app/src/main/assets/ditlibs
           test -s app/src/main/jniLibs/arm64-v8a/libstable_diffusion_core.so
           test -s app/src/main/jniLibs/arm64-v8a/libdit_engine.so
+          test -s app/src/main/assets/qnnlibs/libQnnHtp.so
+          test -s app/src/main/assets/ditlibs/libggml-htp-v85.so
           ls -lh app/src/main/jniLibs/arm64-v8a/ app/src/main/assets/qnnlibs app/src/main/assets/ditlibs
 
       - name: Compile Kotlin (fast failure signal)
