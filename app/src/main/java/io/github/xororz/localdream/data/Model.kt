@@ -751,13 +751,13 @@ class ModelRepository private constructor(private val context: Context) {
     }
 
     private fun createQwen25VlModel(): Model {
-        val id = QWEN25_VL_3B_PACKAGE_ID
+        val id = Model.QWEN25_VL_3B_PACKAGE_ID
         return Model(
             id = id,
             name = "Qwen2.5-VL 3B 识图",
             description = context.getString(R.string.vlm_qwen25_description),
             baseUrl = baseUrl,
-            packageFiles = QWEN25_VL_3B_PACKAGE_FILES.map { entry ->
+            packageFiles = Model.QWEN25_VL_3B_PACKAGE_FILES.map { entry ->
                 val remote = entry.substringBefore('|')
                 "taobao-mnn/Qwen2.5-VL-3B-Instruct-MNN/resolve/main/$remote|${entry.substringAfter('|')}"
             },
@@ -1345,7 +1345,7 @@ class ModelRepository private constructor(private val context: Context) {
             "flux3_image_klein", "qwen_image_2_1_turbo", "krea_2_turbo",
             "anima_turbo_v1_2", "anima_turbo_v1_2_gptaq",
             // VLM
-            QWEN25_VL_3B_PACKAGE_ID,
+            Model.QWEN25_VL_3B_PACKAGE_ID,
         )
 
         // Case-sensitive like app storage (ext4). Pass ignoreCase where the

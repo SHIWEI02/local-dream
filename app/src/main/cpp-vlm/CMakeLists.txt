@@ -48,7 +48,7 @@ add_executable(vlm_core vlm_server.cpp)
 
 set_target_properties(vlm_core PROPERTIES
     OUTPUT_NAME "libvlm_core.so"
-    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin/${CMAKE_ANDROID_ARCH_ABI}"
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin/${ANDROID_ABI}"
     SUFFIX ""
 )
 

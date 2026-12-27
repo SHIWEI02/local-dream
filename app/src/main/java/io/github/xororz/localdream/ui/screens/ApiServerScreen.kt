@@ -243,13 +243,17 @@ fun ApiServerScreen(navController: NavController) {
                             }
                             AssistChip(
                                 onClick = {
-                                    prefs.setTags(
-                                        model.id,
-                                        if (isVision) listOf("image") else listOf("vision"),
-                                    )
-                                    tagVersion++
+                                    if (!model.isVlm) {
+                                        prefs.setTags(
+                                            model.id,
+                                            if (isVision) listOf("image") else listOf("vision"),
+                                        )
+                                        tagVersion++
+                                    }
                                 },
-                                label = { Text(if (isVision) "vision" else "image") },
+                                label = {
+                                    Text(if (model.isVlm || isVision) "vision" else "image")
+                                },
                             )
                         }
                         Spacer(Modifier.height(4.dp))
