@@ -204,7 +204,13 @@ object ChatRequestParser {
             return readLocalImageFile(File(path), messageIndex)
         }
         if (trimmedUrl.startsWith("/")) {
-            return readLocalImageFile(File(trimmedUrl), messageIndex)
+            val candidate = File(trimmedUrl)
+            // Raw base64 (e.g. JPEG "/9j/...") can start with '/'; only treat as a path
+            // when the file exists or the string clearly is not base64 (path/extension chars).
+            val looksLikeBase64 = !candidate.isFile && trimmedUrl.matches(Regex("^[A-Za-z0-9+/=\\s]+$"))
+            if (!looksLikeBase64) {
+                return readLocalImageFile(candidate, messageIndex)
+            }
         }
         if (trimmedUrl.startsWith("http://", ignoreCase = true) ||
             trimmedUrl.startsWith("https://", ignoreCase = true)

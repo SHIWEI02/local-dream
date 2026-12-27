@@ -213,6 +213,8 @@ class ApiHttpServer(
         when {
             method == "GET" && (path == "/v1/models" || path == "/models") ->
                 respondJson(output, 200, listModels())
+            method == "POST" && (path == "/v1/models" || path == "/models") ->
+                respondJson(output, 200, listModels())
             method == "POST" && (path == "/v1/images/generations" || path == "/images/generations") ->
                 handleGeneration(output, body)
             method == "POST" && (path == "/v1/chat/completions" || path == "/chat/completions") ->
