@@ -17,12 +17,12 @@ class ApiPrefs(context: Context) {
     /** Master switch. When false the server is not bound and no port is open. */
     var enabled: Boolean
         get() = prefs.getBoolean(KEY_ENABLED, false)
-        set(value) = prefs.edit().putBoolean(KEY_ENABLED, value).commit()
+        set(value) { prefs.edit().putBoolean(KEY_ENABLED, value).commit() }
 
     /** TCP port the gateway listens on. 8080 keeps clear of the backend's 8081. */
     var port: Int
         get() = prefs.getInt(KEY_PORT, DEFAULT_PORT).coerceIn(1024, 65535)
-        set(value) = prefs.edit().putInt(KEY_PORT, value.coerceIn(1024, 65535)).commit()
+        set(value) { prefs.edit().putInt(KEY_PORT, value.coerceIn(1024, 65535)).commit() }
 
     /**
      * Bearer token clients must present. Empty means "no authentication", which
@@ -30,7 +30,7 @@ class ApiPrefs(context: Context) {
      */
     var apiKey: String
         get() = prefs.getString(KEY_API_KEY, "") ?: ""
-        set(value) = prefs.edit().putString(KEY_API_KEY, value.trim()).commit()
+        set(value) { prefs.edit().putString(KEY_API_KEY, value.trim()).commit() }
 
     /**
      * How long a model stays resident after its last completed call. A new
@@ -39,7 +39,7 @@ class ApiPrefs(context: Context) {
      */
     var idleSeconds: Int
         get() = prefs.getInt(KEY_IDLE_SECONDS, DEFAULT_IDLE_SECONDS).coerceIn(1, 3600)
-        set(value) = prefs.edit().putInt(KEY_IDLE_SECONDS, value.coerceIn(1, 3600)).commit()
+        set(value) { prefs.edit().putInt(KEY_IDLE_SECONDS, value.coerceIn(1, 3600)).commit() }
 
     /**
      * Upstream OpenAI-compatible VLM endpoint for /v1/chat/completions. This
@@ -50,16 +50,16 @@ class ApiPrefs(context: Context) {
      */
     var visionBaseUrl: String
         get() = prefs.getString(KEY_VISION_BASE_URL, "") ?: ""
-        set(value) = prefs.edit().putString(KEY_VISION_BASE_URL, value.trim()).commit()
+        set(value) { prefs.edit().putString(KEY_VISION_BASE_URL, value.trim()).commit() }
 
     var visionApiKey: String
         get() = prefs.getString(KEY_VISION_API_KEY, "") ?: ""
-        set(value) = prefs.edit().putString(KEY_VISION_API_KEY, value.trim()).commit()
+        set(value) { prefs.edit().putString(KEY_VISION_API_KEY, value.trim()).commit() }
 
     /** Model used when a request omits "model"; blank means "first installed". */
     var defaultModelId: String
         get() = prefs.getString(KEY_DEFAULT_MODEL, "") ?: ""
-        set(value) = prefs.edit().putString(KEY_DEFAULT_MODEL, value.trim()).commit()
+        set(value) { prefs.edit().putString(KEY_DEFAULT_MODEL, value.trim()).commit() }
 
     /**
      * Per-model tags shown by GET /v1/models, e.g. ["image"] or ["vision"].

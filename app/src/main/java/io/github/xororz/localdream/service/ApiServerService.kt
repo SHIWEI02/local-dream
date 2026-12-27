@@ -1,4 +1,4 @@
-package io.github.xororz.localdream.api
+package io.github.xororz.localdream.service
 
 import android.app.Notification
 import android.app.NotificationChannel
@@ -11,7 +11,8 @@ import android.os.IBinder
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import io.github.xororz.localdream.R
-import io.github.xororz.localdream.service.BackendService
+import io.github.xororz.localdream.api.ApiHttpServer
+import io.github.xororz.localdream.api.ApiPrefs
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -68,7 +69,7 @@ class ApiServerService : Service() {
                     stopSelfResult(startId)
                     return START_NOT_STICKY
                 }
-                isRunning.value = true
+                _isRunning.value = true
             }
 
             else -> {
@@ -80,7 +81,7 @@ class ApiServerService : Service() {
                     return START_NOT_STICKY
                 }
                 prefs.enabled = true
-                isRunning.value = true
+                _isRunning.value = true
             }
         }
         return START_STICKY
@@ -116,7 +117,7 @@ class ApiServerService : Service() {
             return error
         }
         server = created
-        address.value = created.boundAddress
+        _address.value = created.boundAddress
         updateNotification(created.boundAddress)
         return null
     }
@@ -126,8 +127,8 @@ class ApiServerService : Service() {
         server = null
         if (::backend.isInitialized) backend.shutdown()
         BackendService.apiKeepAlive.value = false
-        isRunning.value = false
-        address.value = ""
+        _isRunning.value = false
+        _address.value = ""
         stopForeground(STOP_FOREGROUND_REMOVE)
     }
 

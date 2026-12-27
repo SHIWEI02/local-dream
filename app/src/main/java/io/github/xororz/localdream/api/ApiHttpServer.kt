@@ -21,8 +21,6 @@ import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.runBlocking
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
 import okhttp3.MediaType.Companion.toMediaTypeOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -60,7 +58,7 @@ class ApiHttpServer(
     // Serializes requests end-to-end (load + generate). `inferring` lets a new
     // request tell "another one is actually generating" (429) from "one is
     // merely loading the model" (queue up and wait).
-    private val gate = Mutex()
+    private val gate = Any()
 
     @Volatile
     private var inferring = false
@@ -254,9 +252,8 @@ class ApiHttpServer(
         if (models.isEmpty()) {
             return respondError(output, 404, "no model is downloaded on this device")
         }
-        val model = when {
-            requestedModel.isBlank() -> prefs.defaultModelId
-                .takeIf { id -> models.any { it.id == id } }
+        val model: Model = when {
+            requestedModel.isBlank() -> models.firstOrNull { it.id == prefs.defaultModelId }
                 ?: models.first()
             else -> models.firstOrNull { it.id == requestedModel }
                 ?: return respondError(
@@ -286,7 +283,7 @@ class ApiHttpServer(
 
         // Blocks until any in-flight *load* completes; a second generation can
         // never overlap because `inferring` covers the whole native call.
-        gate.withLock {
+        synchronized(gate) {
             val loadingError = runBlocking { backend.ensure(model, width, height) }
             if (loadingError != null) {
                 return respondError(output, 503, loadingError, type = "server_error")
