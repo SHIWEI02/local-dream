@@ -33,7 +33,7 @@ jobs:
       # 补丁已经在仓库里时这一步是空操作；不在就现场打上，方便一次性验证。
       - name: Apply patch (if present and not yet applied)
         run: |
-          if [ -f patches/localdream-api-p1.patch ] && ! grep -q "api/ApiHttpServer.kt" app/src/main/java/io/github/xororz/localdream/api/ApiHttpServer.kt 2>/dev/null; then
+          if [ -f patches/localdream-api-p1.patch ] && [ ! -f app/src/main/java/io/github/xororz/localdream/api/ApiHttpServer.kt ]; then
             git apply --3way patches/localdream-api-p1.patch
           fi
 
